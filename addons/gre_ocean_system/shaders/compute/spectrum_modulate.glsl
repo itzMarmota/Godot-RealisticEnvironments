@@ -51,9 +51,9 @@ vec2 conj_complex(in vec2 x) {
 // its float precision however long the game runs. The rounding (< 0.0032 rad/s) does not show.
 #define WAVE_REPEAT_SECONDS 1000.0
 
-// Jerry Tessendorf - Source: Simulating Ocean Water
+// Jerry Tessendorf - Source: Simulating Ocean Water (with capillary surface tension)
 float dispersion_relation(in float k) {
-	float omega = sqrt(max(G*k*tanh(k*depth), 0.f));
+	float omega = sqrt(max((G*k + 7.4e-5*k*k*k)*tanh(k*depth), 0.f));
 	float omega_step = 2.0*PI / WAVE_REPEAT_SECONDS;
 	return round(omega / omega_step) * omega_step;
 }

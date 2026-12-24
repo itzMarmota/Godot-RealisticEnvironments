@@ -12,9 +12,9 @@
 ## 工作原理
 
 - **一个海况，多个平铺块。** `GREWaveSpectrum` 描述整片海：一个由风驱动、按水深修正
-  （TMA）的 JONSWAP 海浪谱。各个 `GREWaveCascade`（级联）是这个海浪谱在不同尺寸上的
-  FFT 平铺块（默认 250、37 和 9 米）。每个平铺块只绘制属于自己的那段波长，所以合在
-  一起正好把海浪谱完整地画一次，从长涌浪到短碎浪。
+  （TMA）的 JONSWAP 海浪谱，并可叠加一列独立的远洋涌浪。各个 `GREWaveCascade`（级联）
+  是这个海浪谱在不同尺寸上的 FFT 平铺块（默认 280、83、23 和 7 米）。每个平铺块只绘制
+  属于自己的那段波长，所以合在一起正好把海浪谱完整地画一次，从长涌浪到短碎浪。
 - **GPU 合成海浪。** 计算着色器把每个级联的海浪谱推进到当前时刻，再做逆 FFT。
   输出是一张位移贴图和一张法线贴图（斜率和泡沫），都带完整的 mip 链。小平铺块比大
   平铺块更新得更频繁，两次更新之间的帧混合两次 FFT 的结果。
@@ -64,7 +64,7 @@
 | 分组 | 内容 |
 | --- | --- |
 | `water_level` | 静水面的高度。 |
-| Waves | `spectrum`：风（没有风源时使用）、`fetch_length`（风区长度；海况充分成长后不再增长）、`water_depth`、`swell`、`spread`、`detail`、`displacement_scale`（1 = 物理浪高，演示场景也用 1），以及海面跟随变化的快慢。可以把它另存为 `.tres` 来复用一种海况。`cascades`（最多 8 个）：`tile_length`，以及泡沫设置（`whitecap`、`foam_generation`、`foam_lifetime`）。平铺长度之间不要互为整数倍，最大的至少为峰值波长的 1.5 倍（否则海洋会发出警告）。修改 `displacement_scale` 后要重新调整 `whitecap`。 |
+| Waves | `spectrum`：风（没有风源时使用）、`fetch_length`（风区长度；海况充分成长后不再增长）、`water_depth`、`swell`、`spread`、`detail`、`displacement_scale`（1 = 物理浪高，演示场景也用 1）、`choppiness`（水平尖峰度）、`wave_skewness`（顺风波峰前倾）、可选独立涌浪（`swell_height`、`swell_direction`、`swell_period`、`swell_spread`），以及海面跟随变化的快慢。可以把它另存为 `.tres` 来复用一种海况。`cascades`（最多 8 个）：`tile_length`，以及泡沫设置（`whitecap`、`foam_generation`、`foam_lifetime`）。平铺长度之间不要互为整数倍，最大的至少为峰值波长的 1.5 倍（否则海洋会发出警告）。修改 `displacement_scale` 后要重新调整 `whitecap`。 |
 | Water | `water_absorption`、`water_scattering`、`water_scattering_anisotropy`：水的颜色只由它们决定。 |
 | Surface | `clear_roughness`、`short_wave_slope_scale`（小到无法模拟的风生涟漪）、`normal_scale`（1 = 物理斜率）。 |
 | Foam | `foam_color`、`foam_intensity`、`foam_roughness`、泡沫纹理及其平铺尺寸。 |

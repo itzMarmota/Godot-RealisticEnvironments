@@ -10,6 +10,8 @@
 
 #define PI (3.141592653589793)
 #define G  (9.81)
+// Surface tension / density for seawater (m^3/s^2): capillary wave dispersion.
+#define SURFACE_TENSION (7.4e-5)
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -31,6 +33,11 @@ layout(push_constant) restrict readonly uniform PushConstants {
 	// between them (GREOceanSystem._update_spectrum_bands()), so no wave is drawn twice.
 	float wavenumber_min;
 	float wavenumber_max;
+	// Independent secondary swell train (bimodal sea state).
+	float swell_alpha;
+	float swell_peak_frequency;
+	float swell_angle;
+	float swell_spread;
 };
 
 // --- HELPER FUNCTIONS ---
@@ -47,7 +54,7 @@ vec2 hash(in uvec2 x) {
 /** Samples a 2D-bivariate normal distribution */
 vec2 gaussian(in vec2 x) {
 	// Use Box-Muller transform to convert uniform distribution->normal distribution.
-	float r = sqrt(max(-2.0 * log(x.x), 0.f));
+	float r = sqrt(-2.0 * log(max(x.x, 1e-7)));
 	float theta = 2.0*PI * x.y;
 	return vec2(r*cos(theta), r*sin(theta));
 }
@@ -62,8 +69,10 @@ vec2 conj_complex(in vec2 x) {
 vec2 dispersion_relation(in float k) {
 	float a = k*depth;
 	float b = tanh(a);
-	float dispersion_relation = sqrt(max(G*k*b, 0.f));
-	float d_dispersion_relation = 0.5*G * (b + a*(1.0 - b*b)) / dispersion_relation;
+	float gk = G*k + SURFACE_TENSION*k*k*k;
+	float dgk = G + 3.0*SURFACE_TENSION*k*k;
+	float dispersion_relation = sqrt(max(gk*b, 1e-12));
+	float d_dispersion_relation = 0.5 * (dgk*b + gk*depth*(1.0 - b*b)) / dispersion_relation;
 
 	// Return both the dispersion relation and its derivative w.r.t. k
 	return vec2(dispersion_relation, d_dispersion_relation);
@@ -115,12 +124,20 @@ vec2 get_spectrum_amplitude(in ivec2 id, in ivec2 map_size) {
 	vec2 dispersion = dispersion_relation(k);
 	float w = dispersion[0];
 	float w_norm = dispersion[1] / k * dk.x*dk.y;
+	float detail_damp = exp(-(1.0-detail)*(1.0-detail) * k*k);
 	float s = TMA_spectrum(w, peak_frequency, alpha);
-	float d = mix(0.5/PI, hasselmann_directional_spread(w, peak_frequency, wind_speed, theta), 1.0 - spread) * exp(-(1.0-detail)*(1.0-detail) * k*k);
+	float d = mix(0.5/PI, hasselmann_directional_spread(w, peak_frequency, wind_speed, theta), 1.0 - spread);
+	float energy = s * d;
+	if (swell_alpha > 0.0) {
+		float s_swell = TMA_spectrum(w, swell_peak_frequency, swell_alpha);
+		float s_shape = 16.0 * (1.0 - swell_spread) + 1.0;
+		float d_swell = mix(0.5/PI, longuet_higgins_function(s_shape, theta - swell_angle), 1.0 - swell_spread);
+		energy += s_swell * d_swell;
+	}
 	// Height variance per mode: E|h0|^2 = S dk / 2 (two unit normals, so the 1/2),
 	// and spectrum_modulate adds h0(k) and conj(h0(-k)), so E|h(k)|^2 = S dk and the
 	// summed height variance matches the spectrum's.
-	return gaussian(hash(uvec2(id + seed))) * sqrt(max(s * d * w_norm, 0.f)) * 0.5;
+	return gaussian(hash(uvec2(id + seed))) * sqrt(max(energy * detail_damp * w_norm, 0.f)) * 0.5;
 }
 
 void main() {

@@ -364,7 +364,7 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 @export_range(0.02, 0.5, 0.01) var max_wave_phase_step := 0.1
 ## Maximum number of cascades sampled per pixel for foam and normals (the largest
 ## tiles first). Fewer is cheaper to shade; the mesh is still displaced by all.
-@export_range(1, 8, 1) var fragment_cascade_limit := 3 :
+@export_range(1, 8, 1) var fragment_cascade_limit := 4 :
 	set(value):
 		fragment_cascade_limit = clampi(value, 1, MAX_CASCADES)
 		_set_water_shader_parameter(&'fragment_cascade_limit', fragment_cascade_limit)
@@ -377,7 +377,7 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 ## Vertex spacing in meters of the finest mesh level, nearest the camera. Every
 ## level doubles it, about every 3 * 16 * spacing meters of distance. Smaller
 ## values give smoother near displacement but more vertices.
-@export_range(0.25, 16.0, 0.25, "suffix:m") var mesh_base_cell_size := 1.0
+@export_range(0.25, 16.0, 0.25, "suffix:m") var mesh_base_cell_size := 0.5
 
 @export_group('Material')
 ## Template for the water material. GREOceanSystem renders with a private duplicate
@@ -417,6 +417,7 @@ var _sky_source_polled := false
 ## True while the sky source gives the camera's atmosphere (get_atmosphere_view_volumes()),
 ## whose observer is read every frame.
 var _aerial_perspective_enabled := false
+var _cloud_weather_enabled := false
 ## Last camera exposure sent to the water material (_update_scene_exposure()).
 var _scene_exposure := 1.0
 ## Set by the sky source's lighting_changed signal.
@@ -428,6 +429,8 @@ var _displacement_maps_b := Texture2DArrayRD.new()
 ## Normals, slopes and foam, maps A and B.
 var _normal_maps_a := Texture2DArrayRD.new()
 var _normal_maps_b := Texture2DArrayRD.new()
+var _variance_maps_a := Texture2DArrayRD.new()
+var _variance_maps_b := Texture2DArrayRD.new()
 var _material : ShaderMaterial
 ## Bound instead of the wave maps while there is no generator (_get_flat_wave_maps()).
 var _flat_wave_maps : Texture2DArray
@@ -450,6 +453,7 @@ var _reflection_renderer : OceanReflectionRenderer
 ## camera is below the waves, drawn just before the water. Null in the editor.
 var _underwater : MeshInstance3D
 var _underwater_material : ShaderMaterial
+var _camera_underwater := false
 ## Whether this ocean has a surface query out for the camera (released in _exit_tree()).
 var _camera_query_submitted := false
 ## The CDLOD mesh (runtime only; in the editor it only sends the uniforms).
@@ -507,6 +511,9 @@ func _process(delta : float) -> void:
 		_update_sky_lighting_shader_parameters()
 	if _aerial_perspective_enabled:
 		_set_water_shader_parameter(&'aerial_observer', _read_sky(&'get_atmosphere_view_observer', Vector4.ZERO))
+	if _cloud_weather_enabled:
+		_set_water_shader_parameter(&'sky_cloud_shadow_params', _read_sky(&'get_cloud_shadow_params', Vector4.ZERO))
+		_set_water_shader_parameter(&'sky_cloud_shadow_scale', _read_sky(&'get_cloud_shadow_scale', Vector2(0.0, 1.0)))
 	if _reflection_renderer != null and reflection_mode == ReflectionMode.PLANAR:
 		_reflection_renderer.set_ambient(_reflection_ambient())
 	_update_scene_exposure()
@@ -533,6 +540,10 @@ func _physics_process(delta : float) -> void:
 ## Wind speed (m/s) the waves follow: the wind source's, else the spectrum's.
 func get_wind_speed() -> float:
 	return GREWindSource.get_speed(_wind_source) if is_instance_valid(_wind_source) else spectrum.wind_speed
+
+## Sustained base wind speed (m/s) for the FFT wave spectrum, without short gusts.
+func _get_base_wind_speed() -> float:
+	return GREWindSource.get_base_speed(_wind_source) if is_instance_valid(_wind_source) else spectrum.wind_speed
 
 ## Direction (degrees, 0 = +Z, 90 = +X) the waves' wind blows toward: the wind
 ## source's, else the spectrum's.
@@ -642,6 +653,8 @@ func _setup_wave_generator() -> void:
 	_displacement_maps_b.texture_rd_rid = descriptors[&'displacement_map_b'].rid if _wave_generator != null else RID()
 	_normal_maps_a.texture_rd_rid = descriptors[&'normal_map_a'].rid if _wave_generator != null else RID()
 	_normal_maps_b.texture_rd_rid = descriptors[&'normal_map_b'].rid if _wave_generator != null else RID()
+	_variance_maps_a.texture_rd_rid = descriptors[&'variance_map_a'].rid if _wave_generator != null else RID()
+	_variance_maps_b.texture_rd_rid = descriptors[&'variance_map_b'].rid if _wave_generator != null else RID()
 	_bind_wave_textures()
 	_update_cascade_uniforms()
 
@@ -649,7 +662,7 @@ func _bind_wave_textures() -> void:
 	_set_water_shader_parameter(&'num_cascades', cascades.size() if _wave_generator != null else 0)
 	# Without a generator the material samples a flat placeholder array (an empty
 	# Texture2DArrayRD falls back to a 2D texture, which the shader's arrays reject).
-	var maps : Array[TextureLayered] = [_displacement_maps_a, _displacement_maps_b, _normal_maps_a, _normal_maps_b]
+	var maps : Array[TextureLayered] = [_displacement_maps_a, _displacement_maps_b, _normal_maps_a, _normal_maps_b, _variance_maps_a, _variance_maps_b]
 	if _wave_generator == null:
 		maps.fill(_get_flat_wave_maps())
 	# Forced: a texture set from RID() gets a new RenderingServer RID.
@@ -657,6 +670,8 @@ func _bind_wave_textures() -> void:
 	_set_water_shader_parameter(&'displacements_b', maps[1], true)
 	_set_water_shader_parameter(&'normals_a', maps[2], true)
 	_set_water_shader_parameter(&'normals_b', maps[3], true)
+	_set_water_shader_parameter(&'variances_a', maps[4], true)
+	_set_water_shader_parameter(&'variances_b', maps[5], true)
 
 ## (Re)builds the interactive waves for interaction_map_size and interaction_cell_size.
 ## Runtime only; off when the size is 0 or their GPU resources fail.
@@ -740,7 +755,7 @@ func _update_micro_roughness() -> void:
 ## computes its next frame one update interval ahead of now, so blending from
 ## its newest frame to that one shows the waves at the current time.
 func _update_waves(frame_delta : float) -> void:
-	var wind_speed := get_wind_speed()
+	var wind_speed := _get_base_wind_speed()
 	var wind_direction := get_wind_direction_degrees()
 	_check_peak_wavelength(wind_speed)
 	var drift := _get_surface_drift()
@@ -755,7 +770,8 @@ func _update_waves(frame_delta : float) -> void:
 			var step := frame_time - state.frame_time if state.frame_count > 0 else 0.0
 			state.advance(step, cascades[i], spectrum, wind_speed, wind_direction)
 			state.advance_foam_drift(step, Vector2(drift.x, drift.z), cascades[i].tile_length / simulation_map_size)
-			_wave_generator.update_cascade(i, cascades[i], state, spectrum.displacement_scale)
+			var wave_dir_world := GREWindSource.direction_to_vector(90.0 - state.wave_direction)
+			_wave_generator.update_cascade(i, cascades[i], state, spectrum.displacement_scale, spectrum.choppiness, wave_dir_world * spectrum.wave_skewness)
 			state.previous_frame_time = state.frame_time
 			state.frame_time = frame_time
 			state.frame_count += 1
@@ -866,9 +882,19 @@ func _update_sky_lighting_shader_parameters() -> void:
 		_zero_sun_reported = false
 	_set_water_shader_parameter(&'sky_sun_direction', sun_direction.normalized())
 	_set_water_shader_parameter(&'sky_sun_visibility', float(_read_sky(&'get_sun_visibility', manual_sun_visibility)))
+	var moon_direction : Vector3 = _read_sky(&'get_moon_direction', Vector3.DOWN)
+	_set_water_shader_parameter(&'sky_moon_direction', moon_direction.normalized() if moon_direction.length_squared() > 0.0001 else Vector3.DOWN)
+	_set_water_shader_parameter(&'sky_moon_visibility', float(_read_sky(&'get_moon_light_visibility', 0.0)))
 	var cloud_cubemap : Texture = _read_sky(&'get_cloud_cubemap', null)
 	_set_water_shader_parameter(&'sky_clouds_enabled', cloud_cubemap != null)
 	_set_water_shader_parameter(&'sky_cloud_cubemap', cloud_cubemap)
+	var cloud_weather : Texture = _read_sky(&'get_cloud_weather_texture', null)
+	_cloud_weather_enabled = cloud_weather != null
+	_set_water_shader_parameter(&'sky_cloud_weather_enabled', _cloud_weather_enabled)
+	_set_water_shader_parameter(&'sky_cloud_weather_map', cloud_weather)
+	if _cloud_weather_enabled:
+		_set_water_shader_parameter(&'sky_cloud_shadow_params', _read_sky(&'get_cloud_shadow_params', Vector4.ZERO))
+		_set_water_shader_parameter(&'sky_cloud_shadow_scale', _read_sky(&'get_cloud_shadow_scale', Vector2(0.0, 1.0)))
 	# Stars: a cubemap, the rotation into its frame (it turns with the sky) and the
 	# scale of its values to scene radiance.
 	var star_cubemap : Texture = _read_sky(&'get_star_cubemap', null)
@@ -1030,10 +1056,12 @@ func _update_planar_reflection_settings() -> void:
 	_reflection_renderer.clip_bias = reflection_clip_bias
 	_reflection_renderer.apply(self, water_level)
 
-## The ambient light of the planar reflection (radiance): the even sky whose irradiance the
-## sky source measures (get_sky_irradiance(), in scene units, negative while unknown), neutral
-## as it only measures luminance; else the manual sky's middle.
+## The ambient light of the planar reflection (radiance): the sky's RGB irradiance
+## divided by pi when available, falling back to scalar luminance or manual sky.
 func _reflection_ambient() -> Color:
+	var rgb : Color = _read_sky(&'get_sky_irradiance_color', Color(-1.0, -1.0, -1.0))
+	if rgb.r >= 0.0:
+		return Color(rgb.r / PI, rgb.g / PI, rgb.b / PI)
 	var irradiance : float = _read_sky(&'get_sky_irradiance', -1.0)
 	if irradiance < 0.0:
 		return manual_sky_top_color.lerp(manual_sky_horizon_color, 0.5)
@@ -1072,20 +1100,29 @@ func _update_underwater(camera : Camera3D) -> void:
 	_surface_queries.submit_query(self, PackedVector3Array([camera.global_position]))
 	_camera_query_submitted = true
 	var result := _surface_queries.get_query_result(self)
+	var surface := water_level
 	var below := false
 	if result != null and not result.samples.is_empty():
-		var surface := result.samples[0].extrapolated_height(_surface_queries.get_query_age(result))
+		surface = result.samples[0].extrapolated_height(_surface_queries.get_query_age(result))
 		below = camera.global_position.y < surface
-	if below != _underwater.visible and is_instance_valid(_sky_source) and _sky_source.has_method(&'set_camera_underwater'):
-		_sky_source.call(&'set_camera_underwater', below)
-	_underwater.visible = below
+	if below != _camera_underwater:
+		_camera_underwater = below
+		if is_instance_valid(_sky_source) and _sky_source.has_method(&'set_camera_underwater'):
+			_sky_source.call(&'set_camera_underwater', below)
+	# Keep the underwater pass active whenever the near clip plane can intersect a wave
+	# (underwater.gdshader discards above-water pixels per fragment for a seamless split waterline).
+	var near_margin := camera.near * tan(deg_to_rad(camera.fov * 0.5)) * 2.0 + 2.0
+	_underwater.visible = below or camera.global_position.y < surface + near_margin
 	_set_water_shader_parameter(&'underwater_churn', underwater_storm_churn * smoothstep(underwater_churn_wind.x, underwater_churn_wind.y, get_wind_speed()))
 	# Both the underwater view and the surface seen from below light the water with it.
 	_set_water_shader_parameter(&'underwater_irradiance', _get_surface_irradiance())
 
 ## Irradiance (scene units, unexposed) on a level surface just above the water: the sky
-## source's light meter (sun, moon and sky), else a white light of energy 1 overhead.
+## source's RGB irradiance (sun, moon and sky), else its scalar lux meter, else white pi.
 func _get_surface_irradiance() -> Vector3:
+	var rgb : Vector3 = _read_sky(&'get_surface_irradiance_color', Vector3(-1.0, -1.0, -1.0))
+	if rgb.x >= 0.0:
+		return rgb
 	var lux := float(_read_sky(&'get_scene_illuminance', -1.0))
 	var unit := float(_read_sky(&'get_illuminance_unit_lux', 0.0))
 	return Vector3.ONE * (lux / unit) if lux >= 0.0 and unit > 0.0 else Vector3.ONE * PI
@@ -1141,6 +1178,8 @@ func _notification(what: int) -> void:
 		_displacement_maps_b.texture_rd_rid = RID()
 		_normal_maps_a.texture_rd_rid = RID()
 		_normal_maps_b.texture_rd_rid = RID()
+		_variance_maps_a.texture_rd_rid = RID()
+		_variance_maps_b.texture_rd_rid = RID()
 		_wave_generator = null
 		_interaction_map.texture_rd_rid = RID()
 		_interaction_foam_map.texture_rd_rid = RID()

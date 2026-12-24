@@ -17,6 +17,9 @@ const SHADER := preload("res://addons/gre_sky_system/shaders/aerial_perspective.
 
 ## Off while there is nothing to haze (no atmosphere, or a clear one).
 var active := false
+## True while the camera is under the water (set by GRESkySystem.set_camera_underwater()):
+## aerial perspective is skipped so air haze does not bleed onto submerged geometry.
+var camera_underwater := false
 ## World position of the observer the view volume was built for, and its altitude
 ## (m) as the volume uses it (GREAtmosphereRenderer.get_observer_altitude()).
 var observer_position := Vector3.ZERO
@@ -95,7 +98,7 @@ func _notification(what: int) -> void:
 
 func _render_callback(_callback_type: int, render_data: RenderData) -> void:
 	_params_mutex.lock()
-	var is_active := active and view_textures.size() == 3
+	var is_active := active and not camera_underwater and view_textures.size() == 3
 	var textures := view_textures.duplicate()
 	var observer := observer_position
 	var params := [observer_altitude, light_direction.x, light_direction.y, light_direction.z, phase_g, max_distance]

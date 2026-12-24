@@ -20,6 +20,7 @@ sky_source_path = NodePath("../SkySystem")
 wind_source_path = NodePath("../WindSystem")
 
 [node name="ExposureController" type="Node" parent="." unique_id=1814142300]
+process_priority = -10
 script = ExtResource("5_exposure")
 light_source_path = NodePath("../SkySystem")
 target_path = NodePath("../SkySystem/WorldEnvironment")

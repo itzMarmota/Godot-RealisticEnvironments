@@ -23,23 +23,42 @@ class_name GREWaveSpectrum extends Resource
 ## (about 175 km at 10 m/s, 700 km at 20 m/s), past which they stop growing. The
 ## largest cascade's tile should be at least 1.5 times the peak wavelength (GREOceanSystem
 ## warns otherwise).
-@export_range(0.1, 1000.0, 0.1, "or_greater", "suffix:km") var fetch_length := 12.0 :
+@export_range(0.1, 1000.0, 0.1, "or_greater", "suffix:km") var fetch_length := 80.0 :
 	set(value): fetch_length = maxf(0.0001, value)
 ## Mean water depth for the finite-depth (TMA) spectrum, in meters. Shallow water
 ## slows the waves and damps the long ones.
-@export_range(0.1, 1000.0, 0.1, "or_greater", "suffix:m") var water_depth := 20.0 :
+@export_range(0.1, 1000.0, 0.1, "or_greater", "suffix:m") var water_depth := 100.0 :
 	set(value): water_depth = maxf(0.1, value)
 ## Swell: higher values make the waves longer-crested and more aligned with the wind.
 @export_range(0.0, 2.0, 0.01) var swell := 0.55
 ## Directional spread: lower values align the waves with the wind, higher values
 ## spread their directions into a rougher, less organized sea.
-@export_range(0.0, 1.0, 0.01) var spread := 0.35
+@export_range(0.0, 1.0, 0.01) var spread := 0.08
 ## Short-wave detail: lower values damp the smallest ripples.
 @export_range(0.0, 1.0, 0.01) var detail := 1.0
 ## Multiplies the waves' displacement (height and horizontal chop) everywhere: the
 ## drawn surface and its shading slopes and water queries. 1 is the height of the spectrum
 ## (JONSWAP). The cascades' whitecap thresholds include it: retune them together.
 @export_range(0.0, 4.0, 0.01, "or_greater") var displacement_scale := 1.0
+## Horizontal choppiness multiplier (1 = physical Gerstner/JONSWAP). Scales horizontal
+## displacement and crest pinching independently of vertical wave height.
+@export_range(0.0, 2.0, 0.01) var choppiness := 1.25
+## Wind-driven forward pitch of wave crests (0 = symmetric Gerstner, higher values lean
+## crests downwind so front/leeward slopes are steeper than back/windward slopes).
+@export_range(0.0, 0.6, 0.01) var wave_skewness := 0.25
+
+@export_group("Swell")
+## Significant wave height (m) of an independent ocean swell train crossing the wind sea.
+## 0 disables the secondary swell (unimodal wind sea only).
+@export_range(0.0, 6.0, 0.05, "or_greater", "suffix:m") var swell_height := 0.65 :
+	set(value): swell_height = maxf(0.0, value)
+## Direction the independent swell travels toward, in degrees: 0 along +Z, 90 along +X.
+@export_range(-360.0, 360.0, 1.0, "degrees") var swell_direction := 45.0
+## Peak wave period (s) of the independent swell. Longer periods make longer-wavelength swells.
+@export_range(3.0, 25.0, 0.1, "or_greater", "suffix:s") var swell_period := 10.5 :
+	set(value): swell_period = maxf(1.0, value)
+## Directional spread of the independent swell (0 = narrow long-crested swell, 1 = isotropic).
+@export_range(0.0, 1.0, 0.01) var swell_spread := 0.15
 
 @export_group("Response")
 ## Turn each cascade's waves toward a new wind direction at a rate set by its tile

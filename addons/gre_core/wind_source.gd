@@ -19,6 +19,13 @@ static func get_speed(node : Node) -> float:
 	return _read(node, &"get_wind_speed", &"wind_speed")
 
 
+## Sustained base wind speed (m/s) without short gusts, falling back to get_speed().
+static func get_base_speed(node : Node) -> float:
+	if node.has_method(&"get_base_wind_speed"):
+		return float(node.call(&"get_base_wind_speed"))
+	return get_speed(node)
+
+
 ## Direction (degrees, 0 = +Z, 90 = +X) the wind of a valid source blows toward.
 static func get_direction(node : Node) -> float:
 	return _read(node, &"get_wind_direction_degrees", &"wind_direction")

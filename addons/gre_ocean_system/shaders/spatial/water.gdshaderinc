@@ -113,10 +113,17 @@ uniform vec4 sky_ground_horizon_color : source_color = vec4(0.16, 0.24, 0.28, 1.
 uniform vec4 sky_ground_bottom_color : source_color = vec4(0.01, 0.02, 0.03, 1.0);
 uniform vec3 sky_sun_direction = vec3(0.0, 0.2, -1.0);
 uniform float sky_sun_visibility : hint_range(0.0, 1.0) = 1.0;
+uniform vec3 sky_moon_direction = vec3(0.0, -1.0, 0.0);
+uniform float sky_moon_visibility : hint_range(0.0, 1.0) = 0.0;
 // Clouds from the sky source (GRESkySystem.get_cloud_cubemap()): rgb premultiplied
 // radiance, a opacity, with a mip chain for rough reflections. Set at runtime by GREOceanSystem.
 uniform bool sky_clouds_enabled = false;
 uniform samplerCube sky_cloud_cubemap : filter_linear_mipmap;
+// 2D camera-centred cloud weather map for spatially-varying cloud shadows on the ocean.
+uniform bool sky_cloud_weather_enabled = false;
+uniform sampler2D sky_cloud_weather_map : filter_linear, repeat_disable;
+uniform vec4 sky_cloud_shadow_params = vec4(0.0); // xy centre, z 1/extent, w mid altitude (m)
+uniform vec2 sky_cloud_shadow_scale = vec2(0.0, 1.0); // x optical depth scale, y camera cloud transmittance
 // Stars from the sky source (get_star_cubemap()): rgb radiance (cd/m2) above the
 // atmosphere with a mip chain, in the frame sky_star_basis turns world directions into;
 // sky_star_radiance_scale turns it into scene radiance. Set at runtime by GREOceanSystem.
@@ -187,7 +194,7 @@ uniform sampler2D scene_depth : hint_depth_texture, filter_nearest, repeat_disab
 // The opaque scene's view-space normals (rgb * 2 - 1), for which way what lies below faces.
 uniform sampler2D scene_normal_roughness : hint_normal_roughness_texture, filter_nearest, repeat_disable;
 uniform bool use_bicubic_normals = true;
-uniform int fragment_cascade_limit : hint_range(1, 8) = 3;
+uniform int fragment_cascade_limit : hint_range(1, 8) = 4;
 // CDLOD mesh (GREOceanLodGrid). Off for the editor's preview plane.
 uniform bool lod_grid_enabled = false;
 uniform float lod_ranges[MAX_LOD_LEVELS];       // beyond range(L), level-L vertices sit on the level L + 1 lattice
@@ -210,6 +217,9 @@ uniform sampler2DArray displacements_b : filter_linear_mipmap, repeat_enable;
 // Normal maps: xy mean slope, z mean squared slope, w foam; full mip chain (mip_chain.glsl).
 uniform sampler2DArray normals_a : hint_normal, filter_linear_mipmap, repeat_enable;
 uniform sampler2DArray normals_b : hint_normal, filter_linear_mipmap, repeat_enable;
+// Variance maps: (sx^2, sz^2, sx*sz, 0) for 2x2 anisotropic LEAN slope covariance.
+uniform sampler2DArray variances_a : filter_linear_mipmap, repeat_enable;
+uniform sampler2DArray variances_b : filter_linear_mipmap, repeat_enable;
 uniform vec4 wave_frame_blends[MAX_CASCADES]; // x: weight of map B (GREOceanSystem._get_cascade_frame_blend())
 // The interactive waves (GREOceanInteraction): the waves hulls make, on a world-locked map
 // around the camera that repeats every window (sampled with repeat wrapping):
@@ -226,12 +236,15 @@ uniform vec4 interaction_window = vec4(0.0, 0.0, 1.0, 1.0); // centre x, z, half
 varying float foam_factor;
 // Flat (uncurved) world position of the displaced surface.
 varying vec3 water_world_position;
+// Macro-scale horizontal compression (1 - J) from large cascades: positive at crests, negative at troughs.
+varying float wave_compression;
 // Fragment -> light(): multiplies the specular highlight (foam covers it).
 varying float light_specular_scale;
 // Fragment -> light(): view-ray transmission for crest_scatter() (Fresnel, foam covers it).
 varying float crest_transmission;
-// Fragment -> light(): GGX alpha of the specular highlight along the wind (x) and across it (y).
+// Fragment -> light(): GGX alpha along principal roughness axes (x major, y minor) and major axis XZ.
 varying vec2 specular_alpha;
+varying vec2 specular_tangent_xz;
 // Fragment -> light(), for a surface seen from below (0 from above): rgb the transmittance
 // of the water between it and the camera, a the share of the surface's light from above
 // that reaches the camera through the surface (1 - Fresnel, foam covers it).
@@ -421,6 +434,7 @@ void vertex() {
 	// mesh can show are averaged away instead of aliasing.
 	float map_size = float(textureSize(displacements_a, 0).x);
 	vec3 displacement = vec3(0);
+	float macro_compression = 0.0;
 	for (uint i = 0U; i < uint(num_cascades); ++i) {
 		vec4 scales = map_scales[i];
 		if (scales.z == 0.0)
@@ -429,13 +443,17 @@ void vertex() {
 		vec4 blend_state = spectrum_blend_states[i];
 		vec3 active_coords = vec3(UV*scales.xy, blend_state.x);
 		float b_weight = wave_frame_blends[i].x;
-		vec3 cascade_displacement = mix(textureLod(displacements_a, active_coords, lod).xyz, textureLod(displacements_b, active_coords, lod).xyz, b_weight) * blend_state.z;
+		vec4 cascade_sample = mix(textureLod(displacements_a, active_coords, lod), textureLod(displacements_b, active_coords, lod), b_weight) * blend_state.z;
 		// Uniform branch: the pending spectrum is only sampled during a crossfade.
 		if (blend_state.w > 0.0) {
 			vec3 pending_coords = vec3(UV*scales.xy, blend_state.y);
-			cascade_displacement += mix(textureLod(displacements_a, pending_coords, lod).xyz, textureLod(displacements_b, pending_coords, lod).xyz, b_weight) * blend_state.w;
+			cascade_sample += mix(textureLod(displacements_a, pending_coords, lod), textureLod(displacements_b, pending_coords, lod), b_weight) * blend_state.w;
 		}
-		displacement += cascade_displacement * scales.z;
+		displacement += cascade_sample.xyz * scales.z;
+		// Accumulate horizontal compression (1 - J) from macro cascades (tile > 20 m).
+		if (scales.x < 0.05) {
+			macro_compression += cascade_sample.w;
+		}
 	}
 	// The interactive waves' height, prefiltered to the vertex spacing like the cascades.
 	if (interaction_enabled) {
@@ -444,6 +462,7 @@ void vertex() {
 	}
 	VERTEX += displacement;
 	water_world_position = VERTEX;
+	wave_compression = clamp(macro_compression, -1.0, 0.85);
 	VERTEX.y -= earth_curvature_drop(VERTEX.xz, CAMERA_POSITION_WORLD);
 }
 
@@ -487,13 +506,19 @@ vec4 texture_bicubic(in sampler2DArray sampler, in vec3 uvw) {
  * bilinear_weight 1 skips the bicubic filter of a single read (8 extra reads), which only
  * helps under magnification.
  */
-vec4 sample_normal_layer(vec2 uv, float layer, vec2 axis, int taps, float lod, float variance_weight, float bilinear_weight, float b_weight) {
+vec4 sample_normal_layer(vec2 uv, float layer, vec2 axis, int taps, float lod, float variance_weight, float bilinear_weight, float b_weight, out vec3 cov) {
 	vec4 sample_a = vec4(0.0);
 	vec4 sample_b = vec4(0.0);
+	vec3 mom2_a = vec3(0.0);
+	vec3 mom2_b = vec3(0.0);
 	for (int t = 0; t < taps; ++t) {
 		vec3 coords = vec3(uv + axis * ((float(t) + 0.5) / float(taps) - 0.5), layer);
 		sample_a += textureLod(normals_a, coords, lod);
 		sample_b += textureLod(normals_b, coords, lod);
+		if (variance_weight > 0.0) {
+			mom2_a += textureLod(variances_a, coords, lod).xyz;
+			mom2_b += textureLod(variances_b, coords, lod).xyz;
+		}
 	}
 	sample_a /= float(taps);
 	sample_b /= float(taps);
@@ -501,13 +526,20 @@ vec4 sample_normal_layer(vec2 uv, float layer, vec2 axis, int taps, float lod, f
 		sample_a = mix(texture_bicubic(normals_a, vec3(uv, layer)), sample_a, bilinear_weight);
 		sample_b = mix(texture_bicubic(normals_b, vec3(uv, layer)), sample_b, bilinear_weight);
 	}
-	// Slopes the reads averaged away: E|g|^2 - |E g|^2 (mip_chain.glsl), per frame, as
-	// blending two frames' slopes is not roughness. Every channel averages linearly, so the
-	// mean over the taps is the mean over the footprint and the spread between taps counts.
-	float variance_a = max(sample_a.z - dot(sample_a.xy, sample_a.xy), 0.0);
-	float variance_b = max(sample_b.z - dot(sample_b.xy, sample_b.xy), 0.0);
+	// Slopes the reads averaged away: E[g g^T] - E[g] E[g]^T per frame, as blending
+	// two frames' slopes is not roughness. Every channel averages linearly.
 	vec4 blended = mix(sample_a, sample_b, b_weight);
-	blended.z = mix(variance_a, variance_b, b_weight) * variance_weight;
+	if (variance_weight > 0.0) {
+		mom2_a /= float(taps);
+		mom2_b /= float(taps);
+		vec3 cov_a = vec3(max(mom2_a.x - sample_a.x * sample_a.x, 0.0), max(mom2_a.y - sample_a.y * sample_a.y, 0.0), mom2_a.z - sample_a.x * sample_a.y);
+		vec3 cov_b = vec3(max(mom2_b.x - sample_b.x * sample_b.x, 0.0), max(mom2_b.y - sample_b.y * sample_b.y, 0.0), mom2_b.z - sample_b.x * sample_b.y);
+		cov = mix(cov_a, cov_b, b_weight) * variance_weight;
+		blended.z = cov.x + cov.y;
+	} else {
+		cov = vec3(0.0);
+		blended.z = 0.0;
+	}
 	return blended;
 }
 
@@ -585,9 +617,8 @@ vec3 sample_sky_gradient(vec3 direction) {
  * as wide as sqrt(12) sigma (4.9 alpha) has the same deviation, so a mip of texels that
  * wide matches it.
  */
-vec2 reflection_footprint(float roughness, float no_v) {
-	float length_along = 4.9 * roughness * roughness;
-	return vec2(length_along, length_along * max(no_v, 0.02));
+vec2 reflection_footprint(vec2 roughness, float no_v) {
+	return vec2(4.9 * roughness.x * roughness.x, 4.9 * roughness.y * roughness.y * max(no_v, 0.02));
 }
 
 /*
@@ -678,21 +709,21 @@ void sample_clear_sky(vec3 direction, out vec3 sky, out vec3 lobe) {
  * below the horizon reflect again off the next wave (second_bounce_reflectance()); what
  * enters the water there brings back body_radiance (water_body_radiance()).
  */
-vec3 sample_rough_procedural_environment(vec3 direction, float roughness, float no_v, float star_weight, vec3 body_radiance) {
-	float rough = saturate(roughness);
-	float sigma = 1.41421356 * rough * rough;
-	float lobe_cap = reflection_lobe_cap(rough);
+vec3 sample_rough_procedural_environment(vec3 direction, vec2 roughness, float no_v, float star_weight, vec3 body_radiance) {
+	vec2 rough = clamp(roughness, vec2(0.0), vec2(1.0));
+	vec2 sigma = 1.41421356 * rough * rough;
+	float lobe_cap = reflection_lobe_cap(rough.x);
 	vec3 along = elevation_axis(direction);
 	vec2 footprint = reflection_footprint(rough, no_v);
 	vec3 sky = vec3(0.0);
-	if (sigma < 0.005) {
+	if (max(sigma.x, sigma.y) < 0.005) {
 		vec3 lobe;
 		sample_clear_sky(direction, sky, lobe);
 		sky += lobe * atmosphere_lobe_phase(direction, lobe_cap);
 	} else {
 		vec3 azimuth_axis = cross(direction, along);
-		float offset_along = tan(min(1.41421356 * sigma, 1.2));
-		float offset_across = tan(min(1.41421356 * sigma * max(no_v, 0.02), 1.2));
+		float offset_along = tan(min(1.41421356 * sigma.x, 1.2));
+		float offset_across = tan(min(1.41421356 * sigma.y * max(no_v, 0.02), 1.2));
 		for (int i = 0; i < 4; ++i) {
 			vec3 offset = i < 2 ? along * offset_along : azimuth_axis * offset_across;
 			vec3 sample_direction = normalize(direction + (i % 2 == 0 ? offset : -offset));
@@ -811,9 +842,7 @@ float water_specular_brdf(vec3 normal, vec3 view, vec3 light_direction, float ro
  * (diffuse attenuation K_d; the scene's lights know nothing of the water).
  */
 vec3 underwater_transmittance(float path_length, float depth) {
-	vec3 beam_attenuation = water_absorption + water_scattering + WATER_MOLECULAR_SCATTERING;
-	vec3 downwelling_attenuation = (water_absorption + water_backscattering()) / WATER_DOWNWELLING_MEAN_COSINE;
-	return exp(-beam_attenuation * path_length - downwelling_attenuation * depth);
+	return exp(-underwater_attenuation() * path_length - underwater_downwelling() * depth);
 }
 
 /* View depth (m, positive) of the opaque scene at a screen point; 0 where there is none (sky). */
@@ -1172,7 +1201,7 @@ vec3 crest_scatter(vec3 normal, vec3 view, vec3 to_light, vec2 rest_xz, float su
  * sea-level atmosphere and the clouds, reflected by the specular BRDF, pre-exposed.
  * Skipped while too faint for the exposure (by day).
  */
-vec3 sky_point_glints(vec3 normal, vec3 view, vec2 alpha) {
+vec3 sky_point_glints(vec3 normal, vec3 view, vec3 tangent, vec2 alpha) {
 	vec3 glints = vec3(0.0);
 	for (int i = 0; i < min(sky_point_count, MAX_SKY_POINTS); ++i) {
 		vec3 direction = sky_point_directions[i];
@@ -1189,7 +1218,7 @@ vec3 sky_point_glints(vec3 normal, vec3 view, vec2 alpha) {
 		}
 		irradiance *= 1.0 - sample_clouds(direction, vec3(0.0, 1.0, 0.0), vec2(0.0)).a;
 		float no_l = saturate(dot(normal, direction));
-		glints += irradiance * (water_specular_brdf_anisotropic(normal, view, direction, vec3(wind_direction.x, 0.0, wind_direction.y), alpha) * no_l);
+		glints += irradiance * (water_specular_brdf_anisotropic(normal, view, direction, tangent, alpha) * no_l);
 	}
 	return glints;
 }
@@ -1242,7 +1271,8 @@ void fragment() {
 
 	vec2 gradient = vec2(0.0);
 	float foam_signal = 0.0;
-	// Total variance of the slopes inside the pixel footprint, over all cascades.
+	// 2x2 slope covariance (var_xx, var_zz, cov_xz) inside the pixel footprint, over all cascades.
+	vec3 slope_cov = vec3(0.0);
 	float slope_variance = 0.0;
 	foam_factor = 0.0;
 	vec3 world_normal = vec3(0.0, 1.0, 0.0);
@@ -1275,21 +1305,30 @@ void fragment() {
 			vec2 tile_uv = UV * scales.xy;
 			vec2 tile_axis = footprint_axis * scales.xy;
 			float b_weight = wave_frame_blends[i].x;
-			vec4 active_sample = sample_normal_layer(tile_uv, blend_state.x, tile_axis, footprint_taps, lod, variance_weight, bilinear_weight, b_weight);
+			vec3 active_cov;
+			vec4 active_sample = sample_normal_layer(tile_uv, blend_state.x, tile_axis, footprint_taps, lod, variance_weight, bilinear_weight, b_weight, active_cov);
 			vec2 cascade_gradient = active_sample.xy * blend_state.z;
-			float cascade_variance = active_sample.z * blend_state.z * blend_state.z;
+			vec3 cascade_cov = active_cov * (blend_state.z * blend_state.z);
 			float cascade_foam = active_sample.w;
 			// Uniform branch: the pending spectrum is only sampled during a crossfade.
 			if (blend_state.w > 0.0) {
-				vec4 pending_sample = sample_normal_layer(tile_uv, blend_state.y, tile_axis, footprint_taps, lod, variance_weight, bilinear_weight, b_weight);
+				vec3 pending_cov;
+				vec4 pending_sample = sample_normal_layer(tile_uv, blend_state.y, tile_axis, footprint_taps, lod, variance_weight, bilinear_weight, b_weight, pending_cov);
 				cascade_gradient += pending_sample.xy * blend_state.w;
-				// The two spectra are independent, so their variances add with squared weights.
-				cascade_variance += pending_sample.z * blend_state.w * blend_state.w;
+				// The two spectra are independent, so their covariances add with squared weights.
+				cascade_cov += pending_cov * (blend_state.w * blend_state.w);
 				// Foam is a non-negative mask, so it crossfades linearly rather than by equal power.
 				cascade_foam = mix(active_sample.w, pending_sample.w, blend_state.w / (blend_state.z + blend_state.w));
 			}
+			// Long-wave straining: short waves riding on compressed large crests steepen,
+			// while stretched troughs smooth them slightly.
+			if (scales.x >= 0.05) {
+				float strain = clamp(1.0 / max(1.0 - wave_compression, 0.65), 0.8, 1.45);
+				cascade_gradient *= strain;
+				cascade_cov *= strain * strain;
+			}
 			gradient += cascade_gradient;
-			slope_variance += cascade_variance;
+			slope_cov += cascade_cov;
 			foam_signal += cascade_foam;
 		}
 
@@ -1301,7 +1340,8 @@ void fragment() {
 		interaction = textureGrad(interaction_map, UV * scale, uv_dx * scale, uv_dy * scale);
 		float fade = interaction_fade(UV);
 		gradient += interaction.yz * fade;
-		slope_variance += max(interaction.w - dot(interaction.yz, interaction.yz), 0.0) * fade;
+		float iv = max(interaction.w - dot(interaction.yz, interaction.yz), 0.0) * fade;
+		slope_cov += vec3(0.5 * iv, 0.5 * iv, 0.0);
 		interaction *= fade;
 		interaction_foam = textureGrad(interaction_foam_map, (UV - interaction_foam_offset) * scale, uv_dx * scale, uv_dy * scale).x * fade;
 		foam_signal += interaction_foam;
@@ -1311,19 +1351,25 @@ void fragment() {
 	foam_factor = saturate(foam_signal * foam_intensity);
 	if (num_cascades > 0 || interaction_enabled) {
 		gradient *= normal_scale;
-		slope_variance *= normal_scale * normal_scale;
+		slope_cov *= normal_scale * normal_scale;
+		slope_variance = slope_cov.x + slope_cov.y;
 		world_normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
 	}
 	world_normal = earth_curvature_tilt(world_normal, water_world_position.xz, CAMERA_POSITION_WORLD);
 	NORMAL = (VIEW_MATRIX * vec4(world_normal, 0.0)).xyz;
 	float foam_coverage = foam_factor;
-	// Reveal the coverage as foam lace: white where the pattern exceeds 1 - coverage,
-	// with a narrow edge. On the rest-position grid (UV), so the lace rides with the
-	// water. Once the pattern's texels shrink below a pixel its mips flatten toward
-	// 0.5 and the threshold no longer keeps the area; there plain coverage takes over.
+	// Reveal the coverage as multi-scale foam lace with wind-aligned Langmuir streaks:
+	// fine lace + non-commensurate mid-scale breakup + downwind-stretched windrows.
 	float detail_texels = footprint_major / foam_detail_tile_size * float(textureSize(foam_detail, 0).x);
 	float detail_lod = log2(max(detail_texels, 1.0));
-	float detail = textureLod(foam_detail, UV / foam_detail_tile_size, detail_lod).r;
+	float detail_fine = textureLod(foam_detail, UV / foam_detail_tile_size, detail_lod).r;
+	float detail_mid = textureLod(foam_detail, (UV * 0.27 + vec2(0.37, 0.71)) / foam_detail_tile_size, max(detail_lod - 1.9, 0.0)).r;
+	vec2 wind_perp = vec2(-wind_direction.y, wind_direction.x);
+	vec2 windrow_uv = vec2(dot(UV, wind_direction) * 0.08, dot(UV, wind_perp) * 0.35) / foam_detail_tile_size;
+	float detail_streak = textureLod(foam_detail, windrow_uv, max(detail_lod - 2.0, 0.0)).r;
+	// Blend fine lace with mid-scale breakup and windrows (streaks strongest in trailing thin foam).
+	float streak_weight = (1.0 - foam_coverage) * 0.28;
+	float detail = mix(mix(detail_fine, detail_mid, 0.25), detail_streak, streak_weight);
 	const float FOAM_EDGE = 0.12;
 	float foam_threshold = (1.0 - foam_coverage) * (1.0 + FOAM_EDGE) - FOAM_EDGE;
 	float revealed_foam = smoothstep(foam_threshold, foam_threshold + FOAM_EDGE, detail);
@@ -1343,30 +1389,48 @@ void fragment() {
 	reflection_direction.y = abs(reflection_direction.y);
 	float clear_water_mask = 1.0 - foam_factor * 0.85;
 	float no_v = saturate(dot(world_normal, view_direction_world));
-	// GGX alpha (perceptual roughness squared) widened by the unresolved slope variance
-	// (Toksvig / LEAN: alpha^2 += variance, the variance of both axes together).
-	// clear_roughness is the micro-roughness of calm water, shared by both axes; the
-	// wind's short waves add their own variance along and across it. The highlight is
-	// anisotropic (specular_alpha: alpha^2 = 2 sigma^2 per axis); the reflections use the
-	// total.
+	// 2x2 total slope covariance (var_xx, var_zz, cov_xz): unresolved wave slopes plus
+	// calm micro-roughness plus Cox-Munk short-wave variance rotated along wind_direction.
 	float base_alpha = clear_roughness * clear_roughness;
-	float shared_variance = 0.5 * (base_alpha * base_alpha + slope_variance);
-	vec2 axis_variance = vec2(shared_variance) + short_wave_slope_variance;
-	float total_variance = axis_variance.x + axis_variance.y;
+	float base_var = 0.5 * base_alpha * base_alpha;
+	vec3 total_cov = slope_cov + vec3(base_var, base_var, 0.0);
+	total_cov.x += short_wave_slope_variance.x * wind_direction.x * wind_direction.x + short_wave_slope_variance.y * wind_direction.y * wind_direction.y;
+	total_cov.y += short_wave_slope_variance.x * wind_direction.y * wind_direction.y + short_wave_slope_variance.y * wind_direction.x * wind_direction.x;
+	total_cov.z += (short_wave_slope_variance.x - short_wave_slope_variance.y) * wind_direction.x * wind_direction.y;
+	float total_variance = total_cov.x + total_cov.y;
 	effective_reflection_roughness = saturate(sqrt(sqrt(total_variance)));
-	vec2 clear_alpha = sqrt(2.0 * axis_variance);
-	vec3 wind_tangent = vec3(wind_direction.x, 0.0, wind_direction.y);
+	// Principal axes and eigenvalues of total_cov for anisotropic GGX specular.
+	float half_trace = 0.5 * total_variance;
+	float half_diff = 0.5 * (total_cov.x - total_cov.y);
+	float disc = sqrt(half_diff * half_diff + total_cov.z * total_cov.z);
+	vec2 clear_alpha = sqrt(2.0 * max(vec2(half_trace + disc, half_trace - disc), vec2(1e-6)));
+	vec2 aniso_dir = wind_direction;
+	if (disc > 1e-6) {
+		float theta_aniso = 0.5 * atan(2.0 * total_cov.z, total_cov.x - total_cov.y);
+		aniso_dir = vec2(cos(theta_aniso), sin(theta_aniso));
+	}
+	vec3 aniso_tangent = vec3(aniso_dir.x, 0.0, aniso_dir.y);
+	// Project slope covariance onto the view's plane of incidence (along) and across it.
+	vec2 view_xz = length(view_direction_world.xz) > 1e-5 ? normalize(view_direction_world.xz) : wind_direction;
+	vec2 view_perp = vec2(-view_xz.y, view_xz.x);
+	float var_along = max(view_xz.x * view_xz.x * total_cov.x + 2.0 * view_xz.x * view_xz.y * total_cov.z + view_xz.y * view_xz.y * total_cov.y, 1e-6);
+	float var_across = max(view_perp.x * view_perp.x * total_cov.x + 2.0 * view_perp.x * view_perp.y * total_cov.z + view_perp.y * view_perp.y * total_cov.y, 1e-6);
+	vec2 aniso_roughness = clamp(sqrt(sqrt(2.0 * vec2(var_along, var_across))), vec2(0.0), vec2(1.0));
 
-	// One Fresnel reflectance for everything the water reflects: the sky, and the
-	// scene geometry of the planar reflection in front of it. Averaged over the
-	// same slopes as the roughness: alpha^2 = 2 sigma^2 per axis.
-	float slope_sigma = sqrt(total_variance) * 0.70710678;
+	// One Fresnel reflectance for everything the water reflects, using slope deviation
+	// along the plane of incidence.
+	float slope_sigma = sqrt(var_along);
 	float sky_fresnel = rough_fresnel(no_v, slope_sigma, sky_reflection_f0);
+	// Wave trough ambient occlusion: stretched troughs below mean sea level see less
+	// of the horizon sky and diffuse downwelling light due to surrounding wave crests.
+	// Naturally stays 1 on calm water and on wave crests.
+	float trough_depth = max(-wave_compression, 0.0) * smoothstep(0.15, -0.35, water_world_position.y - water_level);
+	float trough_ao = 1.0 - clamp(trough_depth * 0.55, 0.0, 0.38);
 	// The water body's color is light that entered the water and scattered back
 	// out: only the share the surface does not reflect leaves toward the eye
 	// (water_body_albedo() holds it for a view from above). Foam lies on top, so it
 	// is not dimmed.
-	vec3 body_albedo = water_body_albedo() * (1.0 - sky_fresnel) / (1.0 - sky_reflection_f0);
+	vec3 body_albedo = water_body_albedo() * (1.0 - sky_fresnel) / (1.0 - sky_reflection_f0) * trough_ao;
 
 	// The scene behind the surface, seen along the refracted view ray. The water
 	// between attenuates it and adds its own color: the body's deep-water albedo
@@ -1385,7 +1449,7 @@ void fragment() {
 		if (max(best_transmittance.r, max(best_transmittance.g, best_transmittance.b)) > 0.001) {
 			vec3 refracted_direction = (VIEW_MATRIX * vec4(refract(-view_direction_world, world_normal, 1.0 / WATER_IOR), 0.0)).xyz;
 			// Search as far as any light comes back from (transmittance 0.001 in the clearest channel).
-			vec3 beam_attenuation = water_absorption + water_scattering + WATER_MOLECULAR_SCATTERING;
+			vec3 beam_attenuation = underwater_attenuation();
 			float clearest = min(beam_attenuation.r, min(beam_attenuation.g, beam_attenuation.b));
 			float max_distance = min(6.9 / clearest, REFRACTION_MAX_DISTANCE);
 			vec2 found_uv = find_refracted_scene(VERTEX, refracted_direction, up_view, straight_below, max_distance, 1.0 / VIEWPORT_SIZE, PROJECTION_MATRIX, INV_PROJECTION_MATRIX);
@@ -1407,13 +1471,33 @@ void fragment() {
 			// t (1 - 1/n), spreading the rays over sqrt(2) sigma (1 - 1/n) radians.
 			float spread = 1.41421356 * slope_sigma * (1.0 - 1.0 / WATER_IOR) * underwater_path;
 			float meters_per_pixel = 2.0 * max(-hit.z, 0.001) / (PROJECTION_MATRIX[1][1] * VIEWPORT_SIZE.y);
-			float refraction_lod = log2(max(2.0 * spread / meters_per_pixel, 1.0));
+			float blur_pixels = clamp(spread / meters_per_pixel, 0.0, 12.0);
 			vec3 hit_world = (INV_VIEW_MATRIX * vec4(hit.xyz, 1.0)).xyz;
-			vec3 hit_normal = (INV_VIEW_MATRIX * vec4(textureLod(scene_normal_roughness, refracted_uv, 0.0).xyz * 2.0 - 1.0, 0.0)).xyz;
+			vec3 hit_normal = normalize((INV_VIEW_MATRIX * vec4(textureLod(scene_normal_roughness, refracted_uv, 0.0).xyz * 2.0 - 1.0, 0.0)).xyz);
 #ifndef WATER_NO_CAUSTICS
-			caustics = caustic_light(hit_world, normalize(hit_normal), sun_dir, water_world_position, UV, meters_per_pixel);
+			caustics = caustic_light(hit_world, hit_normal, sun_dir, water_world_position, UV, meters_per_pixel);
 #endif
-					vec3 behind = textureLod(scene_color, refracted_uv, refraction_lod).rgb * caustics;
+			// Depth-aware refraction blur at mip 0: never sample the unfiltered mip chain
+			// across the waterline or sky background (which would bleed bright sky onto submerged hulls).
+			vec3 behind = textureLod(scene_color, refracted_uv, 0.0).rgb;
+			if (blur_pixels > 0.75) {
+				vec2 step_uv = blur_pixels / VIEWPORT_SIZE;
+				vec2 taps[4] = vec2[4](vec2(step_uv.x, 0.0), vec2(-step_uv.x, 0.0), vec2(0.0, step_uv.y), vec2(0.0, -step_uv.y));
+				float weight_sum = 1.0;
+				for (int t = 0; t < 4; ++t) {
+					vec2 tap_uv = clamp(refracted_uv + taps[t], vec2(0.0), vec2(1.0));
+					vec4 tap_hit = scene_view_position(tap_uv, INV_PROJECTION_MATRIX);
+					if (tap_hit.w > 0.0 && dot(tap_hit.xyz - VERTEX, up_view) <= 0.0) {
+						behind += textureLod(scene_color, tap_uv, 0.0).rgb;
+						weight_sum += 1.0;
+					}
+				}
+				behind /= weight_sum;
+			}
+			// Opaque pass lights downward-facing hull undersides with bright air-sky ambient;
+			// underwater they only receive dim upward-backscattered light from the deep sea.
+			float underside_dim = mix(0.25, 1.0, smoothstep(-0.3, 0.3, hit_normal.y));
+			behind *= caustics * underside_dim;
 			transmitted_radiance = behind * water_transmittance * (1.0 - sky_fresnel) * (1.0 - foam_factor);
 		}
 	}
@@ -1422,7 +1506,7 @@ void fragment() {
 	vec3 base_albedo = mix(body_albedo, foam_color.rgb * mix(0.75, 1.0, detail), foam_factor);
 	sky_reflection_amount = saturate(sky_reflection_strength * sky_fresnel * clear_water_mask);
 	// The highlight itself is lit in light(); this copy (per unit of sun irradiance) is for the debug view.
-	sun_specular_amount = water_specular_brdf_anisotropic(world_normal, view_direction_world, sun_dir, wind_tangent, clear_alpha) * saturate(dot(world_normal, sun_dir));
+	sun_specular_amount = water_specular_brdf_anisotropic(world_normal, view_direction_world, sun_dir, aniso_tangent, clear_alpha) * saturate(dot(world_normal, sun_dir));
 
 	// The planar (or screen-space) reflection: rgb premultiplied by geometry coverage (a),
 	// and the share of the reflection it covers (0 off screen of the mirrored camera, where
@@ -1457,7 +1541,7 @@ void fragment() {
 		vec3 across = cross(reflection_direction, along);
 		vec4 probe_along = ray_end.w > 0.0 ? vec4(water_world_position + normalize(reflection_direction + along * FOOTPRINT_PROBE) * hit_distance, 1.0) : vec4(normalize(reflection_direction + along * FOOTPRINT_PROBE), 0.0);
 		vec4 probe_across = ray_end.w > 0.0 ? vec4(water_world_position + normalize(reflection_direction + across * FOOTPRINT_PROBE) * hit_distance, 1.0) : vec4(normalize(reflection_direction + across * FOOTPRINT_PROBE), 0.0);
-		vec2 footprint = reflection_footprint(effective_reflection_roughness, no_v);
+		vec2 footprint = reflection_footprint(aniso_roughness, no_v);
 		vec2 major_uv = (planar_reflection_project(probe_along).xy - reflection_uv.xy) / FOOTPRINT_PROBE * footprint.x;
 		float minor_texels = length((planar_reflection_project(probe_across).xy - reflection_uv.xy) / FOOTPRINT_PROBE * footprint.y * vec2(textureSize(planar_reflection_texture, 0)));
 		vec2 reads = image_footprint_reads(length(major_uv * vec2(textureSize(planar_reflection_texture, 0))), minor_texels);
@@ -1477,7 +1561,7 @@ void fragment() {
 			float hit_distance = distance(hit_position.xyz, VERTEX);
 			vec3 along = (VIEW_MATRIX * vec4(elevation_axis(reflection_direction), 0.0)).xyz;
 			vec3 across = cross(reflection_view, along);
-			vec2 footprint = reflection_footprint(effective_reflection_roughness, no_v);
+			vec2 footprint = reflection_footprint(aniso_roughness, no_v);
 			vec2 major_uv = (screen_project(VERTEX + normalize(reflection_view + along * FOOTPRINT_PROBE) * hit_distance, PROJECTION_MATRIX) - hit.xy) / FOOTPRINT_PROBE * footprint.x;
 			float minor_texels = length((screen_project(VERTEX + normalize(reflection_view + across * FOOTPRINT_PROBE) * hit_distance, PROJECTION_MATRIX) - hit.xy) / FOOTPRINT_PROBE * footprint.y * VIEWPORT_SIZE);
 			vec2 reads = image_footprint_reads(length(major_uv * VIEWPORT_SIZE), minor_texels);
@@ -1493,7 +1577,9 @@ void fragment() {
 	// Seen from the bottom of the atmosphere; the camera's own path to the water is
 	// hazed afterwards, with the rest of the scene (the sky source's aerial perspective).
 	vec3 body_radiance = water_body_radiance();
-	reflected_sky_color = sample_rough_procedural_environment(reflection_direction, effective_reflection_roughness, no_v, 1.0 - planar_coverage, body_radiance);
+	reflected_sky_color = sample_rough_procedural_environment(reflection_direction, aniso_roughness, no_v, 1.0 - planar_coverage, body_radiance);
+	// Low-angle reflections from inside wave troughs are partly blocked by surrounding crests.
+	reflected_sky_color *= mix(trough_ao, 1.0, saturate(reflection_direction.y * 2.5));
 	// Reflected scene geometry hides the sky behind it (alpha: geometry coverage).
 	float sky_visible = 1.0 - planar_coverage * planar_sample.a;
 	vec3 reflected_color = reflected_sky_color * sky_visible + planar_sample.rgb * planar_coverage;
@@ -1504,10 +1590,10 @@ void fragment() {
 	// The peak of the haze's glow, reflected like a light (sky_glow_core()): the specular
 	// BRDF gives its reflection the shape the sun's own has.
 	vec3 glow_direction;
-	vec3 glow_irradiance = sky_glow_core(effective_reflection_roughness, glow_direction);
+	vec3 glow_irradiance = sky_glow_core(aniso_roughness.x, glow_direction);
 	if (glow_irradiance != vec3(0.0)) {
 		float glow_no_l = saturate(dot(world_normal, glow_direction));
-		reflection_radiance += glow_irradiance * (water_specular_brdf_anisotropic(world_normal, view_direction_world, glow_direction, wind_tangent, clear_alpha) * glow_no_l
+		reflection_radiance += glow_irradiance * (water_specular_brdf_anisotropic(world_normal, view_direction_world, glow_direction, aniso_tangent, clear_alpha) * glow_no_l
 				* sky_reflection_strength * clear_water_mask * sky_visible);
 	}
 
@@ -1567,6 +1653,7 @@ void fragment() {
 		light_specular_scale = 0.0;
 		crest_transmission = 0.0;
 		specular_alpha = vec2(1.0);
+		specular_tangent_xz = wind_direction;
 		underwater_view_transmission = vec4(0.0);
 		seen_from_below = 0.0;
 	} else if (from_below) {
@@ -1581,7 +1668,7 @@ void fragment() {
 		vec3 sky_through = vec3(0.0);
 		if (inside_fresnel < 1.0) {
 			vec3 to_sky = normalize(refract(toward_surface, -world_normal, WATER_IOR));
-			sky_through = sample_rough_procedural_environment(vec3(to_sky.x, abs(to_sky.y), to_sky.z), effective_reflection_roughness, 1.0, 1.0, water_body_radiance());
+			sky_through = sample_rough_procedural_environment(vec3(to_sky.x, abs(to_sky.y), to_sky.z), aniso_roughness, 1.0, 1.0, water_body_radiance());
 			// What stands above the water in the window (a hull, a mast): the refracted ray
 			// marched against the opaque scene on screen, like the screen-space reflections.
 			// The screen holds it as drawn in air, before the underwater view dimmed it.
@@ -1594,11 +1681,15 @@ void fragment() {
 		float path = distance(CAMERA_POSITION_WORLD, drawn_position);
 		vec3 path_transmittance = exp(-underwater_attenuation() * path);
 		float through = (1.0 - inside_fresnel) * (1.0 - foam_factor);
-		vec3 sun = normalize(sky_sun_direction);
-		vec3 inscatter = underwater_path_light(toward_surface, max(water_level - CAMERA_POSITION_WORLD.y, 0.0), path, underwater_irradiance, sun, sky_sun_visibility)
-				+ underwater_shafts(CAMERA_POSITION_WORLD, toward_surface, path, underwater_irradiance, sun, sky_sun_visibility,
+		bool use_sun = sky_sun_visibility > 0.0 && sky_sun_direction.y > 0.0;
+		vec3 uw_light_dir = use_sun ? normalize(sky_sun_direction) : normalize(sky_moon_direction);
+		float uw_light_vis = use_sun ? sky_sun_visibility : sky_moon_visibility;
+		float surface_y = max(water_world_position.y, water_level);
+		float cam_depth = max(surface_y - CAMERA_POSITION_WORLD.y, 0.0);
+		vec3 inscatter = underwater_path_light(toward_surface, cam_depth, path, underwater_irradiance, uw_light_dir, uw_light_vis)
+				+ underwater_shafts(CAMERA_POSITION_WORLD, toward_surface, path, surface_y, underwater_irradiance, uw_light_dir, uw_light_vis,
 					2.0 / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y), interleaved_gradient_noise(FRAGCOORD.xy));
-		vec3 reflected_water = underwater_path_light(reflect(toward_surface, -world_normal), 0.0, 1.0e6, underwater_irradiance, sun, sky_sun_visibility);
+		vec3 reflected_water = underwater_path_light(reflect(toward_surface, -world_normal), 0.0, 1.0e6, underwater_irradiance, uw_light_dir, uw_light_vis);
 		vec3 water_light = (inside_fresnel * (1.0 - foam_factor) * reflected_water * path_transmittance + inscatter) * scene_exposure;
 		ALBEDO = foam_color.rgb * mix(0.75, 1.0, detail) * foam_factor * path_transmittance;
 		METALLIC = 0.0;
@@ -1610,6 +1701,7 @@ void fragment() {
 		light_specular_scale = 0.0;
 		crest_transmission = 0.0;
 		specular_alpha = clear_alpha;
+		specular_tangent_xz = aniso_dir;
 		underwater_view_transmission = vec4(path_transmittance, through * sun_specular_strength);
 		seen_from_below = 1.0;
 	} else {
@@ -1624,14 +1716,70 @@ void fragment() {
 		light_specular_scale = sun_specular_strength * clear_water_mask;
 		crest_transmission = (1.0 - sky_fresnel) * (1.0 - foam_factor);
 		specular_alpha = mix(clear_alpha, vec2(foam_roughness * foam_roughness), foam_factor);
+		specular_tangent_xz = aniso_dir;
 		underwater_view_transmission = vec4(0.0);
 		seen_from_below = 0.0;
 #ifndef WATER_NO_SKY_POINTS
 		if (sky_point_count > 0) {
-			EMISSION += sky_point_glints(world_normal, view_direction_world, clear_alpha) * light_specular_scale / scene_exposure;
+			EMISSION += sky_point_glints(world_normal, view_direction_world, aniso_tangent, clear_alpha) * light_specular_scale / scene_exposure;
 		}
 #endif
 	}
+}
+
+/*
+ * Optical depth of the cloud weather map along to_light from world_xz.
+ */
+float _cloud_shadow_tau(vec2 world_xz, vec3 to_light, out float inside) {
+	vec2 hit_xz = world_xz + to_light.xz * (sky_cloud_shadow_params.w / max(to_light.y, 0.12));
+	vec2 uv = (hit_xz - sky_cloud_shadow_params.xy) * sky_cloud_shadow_params.z + 0.5;
+	vec2 edge = abs(uv - 0.5) * 2.0;
+	inside = 1.0 - smoothstep(0.85, 1.0, max(edge.x, edge.y));
+	vec4 weather = textureLod(sky_cloud_weather_map, clamp(uv, vec2(0.0), vec2(1.0)), 0.0);
+	return weather.r * weather.r * weather.b * mix(0.22, 1.0, weather.g) * sky_cloud_shadow_scale.x / max(to_light.y, 0.15);
+}
+
+/*
+ * Spatially-varying cloud shadow multiplier on the ocean relative to the camera's
+ * weather-map transmittance, so water next to the camera/boat always matches the boat's
+ * directional lighting while distant clouds cast real shadows and sunny gaps brighten up
+ * to at most unoccluded sunlight.
+ */
+float cloud_shadow_factor(vec3 world_pos, vec3 to_light) {
+	if (!sky_cloud_weather_enabled || sky_cloud_shadow_scale.x <= 0.0 || to_light.y <= 0.0) {
+		return 1.0;
+	}
+	float inside_pos;
+	float tau_pos = _cloud_shadow_tau(world_pos.xz, to_light, inside_pos);
+	float inside_cam;
+	float tau_cam = _cloud_shadow_tau(sky_cloud_shadow_params.xy, to_light, inside_cam);
+	float relative = exp(-(tau_pos - tau_cam));
+	float max_boost = 1.0 / max(sky_cloud_shadow_scale.y, 0.1);
+	return mix(1.0, min(relative, max_boost), inside_pos);
+}
+
+/*
+ * Soft self-shadowing of wave troughs by sunward wave crests at low-to-moderate sun
+ * elevations. Skipped when the sun is high enough that waves cannot occlude it.
+ */
+float wave_sun_shadow(vec2 rest_xz, vec3 to_light) {
+#ifdef WATER_NO_CAUSTICS
+	return 1.0;
+#else
+	if (to_light.y > 0.6 || to_light.y <= 0.0 || num_cascades == 0) {
+		return 1.0;
+	}
+	float h_origin = wave_height_at(rest_xz, 0.5);
+	float max_block = 0.0;
+	float t = 2.5;
+	for (int k = 0; k < 3; ++k) {
+		float delta_h = wave_height_at(rest_xz + to_light.xz * t, t * 0.4) - h_origin;
+		max_block = max(max_block, (delta_h - to_light.y * t) / (0.35 + 0.08 * t));
+		t *= 2.7;
+	}
+	float low_sun_fade = smoothstep(0.6, 0.45, to_light.y);
+	return mix(1.0, mix(1.0, 0.18, smoothstep(0.0, 1.0, max_block)), low_sun_fade);
+#endif
 }
 
 /*
@@ -1652,6 +1800,11 @@ void light() {
 					* underwater_view_transmission.rgb * underwater_view_transmission.a;
 		}
 	} else {
+		vec3 world_light = (INV_VIEW_MATRIX * vec4(LIGHT, 0.0)).xyz;
+		float cloud_shadow = LIGHT_IS_DIRECTIONAL ? cloud_shadow_factor(water_world_position, world_light) : 1.0;
+		float wave_shadow = LIGHT_IS_DIRECTIONAL ? wave_sun_shadow(UV, world_light) : 1.0;
+		vec3 lit = LIGHT_COLOR * ATTENUATION * cloud_shadow;
+		vec3 direct_lit = lit * wave_shadow;
 		// Water body: light refracted into the water and scattered back up. It depends
 		// on how high the light is, not on the wave facet; Lambert on the facets made
 		// the water look like shaded plastic.
@@ -1664,20 +1817,20 @@ void light() {
 		// behind shines through toward the viewer.
 		float foam_light = max(no_l + FOAM_WRAP, 0.0) / (1.0 + FOAM_WRAP)
 			+ FOAM_TRANSMISSION * pow(max(dot(-VIEW, LIGHT), 0.0), FOAM_TRANSMISSION_POWER);
-		DIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * mix(body_light, foam_light, foam_factor) / PI;
-		// Light that crossed a wave crest and scatters toward the eye. Not scaled by albedo.
+		DIFFUSE_LIGHT += direct_lit * mix(body_light, foam_light, foam_factor) / PI;
+		// Light that crossed a wave crest and scatters toward the eye. Not scaled by albedo
+		// or wave_shadow (crest_light_path already measures the light path through the crest).
 		if (crest_transmission > 0.0) {
 			vec3 world_normal = (INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz;
 			vec3 world_view = (INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz;
-			vec3 world_light = (INV_VIEW_MATRIX * vec4(LIGHT, 0.0)).xyz;
 			float light_path;
 			float phase;
 			vec3 crest = crest_scatter(world_normal, world_view, world_light, UV, water_world_position.y, light_path, phase);
-			SPECULAR_LIGHT += LIGHT_COLOR * ATTENUATION / PI * crest * crest_transmission;
+			SPECULAR_LIGHT += lit / PI * crest * crest_transmission;
 		}
 		if (no_l > 0.0) {
-			vec3 tangent = (VIEW_MATRIX * vec4(wind_direction.x, 0.0, wind_direction.y, 0.0)).xyz;
-			SPECULAR_LIGHT += LIGHT_COLOR * ATTENUATION * (no_l / PI) * water_specular_brdf_anisotropic(NORMAL, VIEW, LIGHT, tangent, specular_alpha) * light_specular_scale;
+			vec3 tangent = (VIEW_MATRIX * vec4(specular_tangent_xz.x, 0.0, specular_tangent_xz.y, 0.0)).xyz;
+			SPECULAR_LIGHT += direct_lit * (no_l / PI) * water_specular_brdf_anisotropic(NORMAL, VIEW, LIGHT, tangent, specular_alpha) * light_specular_scale;
 		}
 	}
 }

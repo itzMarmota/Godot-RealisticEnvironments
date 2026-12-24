@@ -45,6 +45,8 @@ var sea_cubemap := TextureCubemapRD.new()
 ## The clouds seen from the camera (CAMERA_CUBEMAP_SIZE, every face), encoded and
 ## filtered the same way.
 var camera_cubemap := TextureCubemapRD.new()
+## Camera-centred 2D weather map (coverage, type, density, warp) for cloud shadows on water.
+var weather_texture := Texture2DRD.new()
 
 ## 1, 2 or 4: each frame refreshes one texel of every stride x stride block.
 var update_stride := 4 :
@@ -73,9 +75,10 @@ var _transmittance_lut : RID
 var _weather_pipeline : RID
 var _weather_set : RID
 var _raymarch_pipeline : RID
+var _rescale_pipeline : RID
 var _mip_pipeline : RID
 ## Per cubemap: [face size, face mode, face count, raymarch set, mip sets (Array[RID],
-## [level - 1] reads level - 1 and writes level)].
+## [level - 1] reads level - 1 and writes level), rescale set].
 var _cubemaps : Array[Array] = []
 var _params_buffer : RID
 var _frame := 0
@@ -97,6 +100,7 @@ func _init(device : RenderingDevice, sea_face_size : int, sky_ambient_buffer : R
 	_shape_noise = _context.create_texture_rid(RenderingDevice.TEXTURE_TYPE_3D, RenderingDevice.DATA_FORMAT_R8_UNORM, Vector3i.ONE * SHAPE_NOISE_SIZE, storage_usage)
 	_detail_noise = _context.create_texture_rid(RenderingDevice.TEXTURE_TYPE_3D, RenderingDevice.DATA_FORMAT_R8_UNORM, Vector3i.ONE * DETAIL_NOISE_SIZE, storage_usage)
 	_weather_map = _context.create_texture_rid(RenderingDevice.TEXTURE_TYPE_2D, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, Vector3i(WEATHER_MAP_SIZE, WEATHER_MAP_SIZE, 1), storage_usage)
+	weather_texture.texture_rd_rid = _weather_map
 	_params_buffer = _context.create_storage_buffer(PARAMS_SIZE).rid
 
 	var noise_shader := _context.load_shader_file(NOISE_BAKE_SHADER)
@@ -108,8 +112,10 @@ func _init(device : RenderingDevice, sea_face_size : int, sky_ambient_buffer : R
 	_weather_pipeline = _context.create_compute_pipeline(weather_shader)
 	_weather_set = _context.create_uniform_set([GRERenderingContext.image_uniform(0, _weather_map)], weather_shader)
 
-	var raymarch_shader := _context.load_shader_file(RAYMARCH_SHADER)
+	var raymarch_shader := _context.load_shader_file(RAYMARCH_SHADER, &"raymarch")
 	_raymarch_pipeline = _context.create_compute_pipeline(raymarch_shader)
+	var rescale_shader := _context.load_shader_file(RAYMARCH_SHADER, &"rescale")
+	_rescale_pipeline = _context.create_compute_pipeline(rescale_shader)
 	var mip_shader := _context.load_shader_file(MIP_DOWNSAMPLE_SHADER)
 	_mip_pipeline = _context.create_compute_pipeline(mip_shader)
 	for cubemap in [[sea_cubemap, sea_face_size, 0, SEA_FACE_COUNT], [camera_cubemap, CAMERA_CUBEMAP_SIZE, 1, CAMERA_FACE_COUNT]]:
@@ -136,10 +142,11 @@ func _init(device : RenderingDevice, sea_face_size : int, sky_ambient_buffer : R
 			GRERenderingContext.buffer_uniform(5, sky_ambient_buffer),
 			GRERenderingContext.sampled_uniform(6, linear_clamp, transmittance_lut),
 		], raymarch_shader)
+		var rescale_set := _context.create_uniform_set([GRERenderingContext.image_uniform(0, mip_views[0])], rescale_shader)
 		var mip_sets : Array[RID] = []
 		for mip in range(1, mip_count):
 			mip_sets.push_back(_context.create_uniform_set([GRERenderingContext.image_uniform(0, mip_views[mip - 1]), GRERenderingContext.image_uniform(1, mip_views[mip])], mip_shader))
-		_cubemaps.push_back([face_size, cubemap[2], cubemap[3], raymarch_set, mip_sets])
+		_cubemaps.push_back([face_size, cubemap[2], cubemap[3], raymarch_set, mip_sets, rescale_set])
 
 	var compute_list := _device.compute_list_begin()
 	_device.compute_list_bind_compute_pipeline(compute_list, noise_pipeline)
@@ -159,6 +166,7 @@ func _init(device : RenderingDevice, sea_face_size : int, sky_ambient_buffer : R
 func release() -> void:
 	sea_cubemap.texture_rd_rid = RID()
 	camera_cubemap.texture_rd_rid = RID()
+	weather_texture.texture_rd_rid = RID()
 	_context.free()
 	_context = null
 
@@ -193,7 +201,7 @@ func get_refresh_frames() -> int:
 ## altitude (m) for its transmittance LUT; haze_wavelength_exponent: the haze's
 ## (GRECloudPreset), for the LUT's colour; sky_light_scale multiplies the sky's light.
 func render(camera_position : Vector3, preset : GRECloudPreset, wind_offset : Vector2, evolution_time : float,
-		light_direction : Vector3, light_color : Color, atmosphere_top : float, haze_wavelength_exponent : float, sky_light_scale : float) -> void:
+		light_direction : Vector3, light_color : Color, atmosphere_top : float, haze_wavelength_exponent : float, sky_light_scale : float, exposure_ratio := 1.0) -> void:
 	var params := _pack_params(camera_position, preset, wind_offset, evolution_time, light_direction, light_color, atmosphere_top, haze_wavelength_exponent, sky_light_scale)
 	_device.buffer_update(_params_buffer, 0, params.size(), params)
 
@@ -220,6 +228,19 @@ func render(camera_position : Vector3, preset : GRECloudPreset, wind_offset : Ve
 	var weather_groups := ceili(WEATHER_MAP_SIZE / 8.0)
 	_device.compute_list_dispatch(compute_list, weather_groups, weather_groups, 1)
 	_device.compute_list_add_barrier(compute_list)
+
+	# Keep untouched cubemap texels and temporal history synchronized when camera exposure moves.
+	if _fresh_frames <= 0 and absf(exposure_ratio - 1.0) > 0.001:
+		for i in _cubemaps.size():
+			var cubemap := _cubemaps[i]
+			var face_size : int = cubemap[0]
+			_device.compute_list_bind_compute_pipeline(compute_list, _rescale_pipeline)
+			_device.compute_list_bind_uniform_set(compute_list, cubemap[5], 0)
+			var rescale_push := GRERenderingContext.create_push_constant([face_size, cubemap[1], exposure_ratio, 0.0])
+			_device.compute_list_set_push_constant(compute_list, rescale_push, rescale_push.size())
+			var rescale_groups := ceili(face_size / 8.0)
+			_device.compute_list_dispatch(compute_list, rescale_groups, rescale_groups, cubemap[2])
+		_device.compute_list_add_barrier(compute_list)
 
 	for i in _cubemaps.size():
 		var cubemap := _cubemaps[i]

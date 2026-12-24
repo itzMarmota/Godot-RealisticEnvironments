@@ -22,6 +22,10 @@ class SpectrumInputs:
 	var swell := 0.0
 	var spread := 0.0
 	var detail := 0.0
+	var swell_height := 0.0
+	var swell_direction := 0.0
+	var swell_period := 11.0
+	var swell_spread := 0.15
 
 ## Random seed of the cascade's spectrum.
 var spectrum_seed := Vector2i.ZERO
@@ -182,6 +186,10 @@ func _build_target_inputs(spectrum : GREWaveSpectrum, wind_speed : float) -> Spe
 	inputs.swell = spectrum.swell
 	inputs.spread = spectrum.spread
 	inputs.detail = spectrum.detail
+	inputs.swell_height = spectrum.swell_height
+	inputs.swell_direction = _world_to_spectrum_direction(spectrum.swell_direction)
+	inputs.swell_period = spectrum.swell_period
+	inputs.swell_spread = spectrum.swell_spread
 	return inputs
 
 
@@ -194,6 +202,10 @@ static func _inputs_need_refresh(active : SpectrumInputs, target : SpectrumInput
 		or not is_equal_approx(active.swell, target.swell)
 		or not is_equal_approx(active.spread, target.spread)
 		or not is_equal_approx(active.detail, target.detail)
+		or not is_equal_approx(active.swell_height, target.swell_height)
+		or not is_equal_approx(active.swell_direction, target.swell_direction)
+		or not is_equal_approx(active.swell_period, target.swell_period)
+		or not is_equal_approx(active.swell_spread, target.swell_spread)
 	)
 
 

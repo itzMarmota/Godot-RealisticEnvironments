@@ -50,6 +50,11 @@ func get_wind_speed() -> float:
 	return maxf(0.0, wind_speed + _get_gust())
 
 
+## Sustained base wind speed (m/s) without procedural gusts.
+func get_base_wind_speed() -> float:
+	return wind_speed
+
+
 ## Direction the wind blows toward, in degrees: 0 along +Z, 90 along +X.
 func get_wind_direction_degrees() -> float:
 	return wind_direction

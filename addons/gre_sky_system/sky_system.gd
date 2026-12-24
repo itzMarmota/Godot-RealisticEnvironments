@@ -362,10 +362,14 @@ var _direct_irradiance := 0.0
 ## clouds (read back from GREAtmosphereRenderer.camera_sky_light_buffer); < 0 until the
 ## first readback arrives.
 var _sky_irradiance := -1.0
+var _sky_irradiance_color := Color(-1.0, -1.0, -1.0)
 var _sky_light_read_pending := false
+var _camera_underwater := false
 ## The camera's exposure (its CameraAttributes.exposure_multiplier, or the world's), read
 ## every frame: the atmosphere's and the clouds' textures are stored pre-exposed by it.
 var _exposure := 1.0
+var _previous_exposure := 1.0
+var _radiance_exposure := -1.0
 ## World position of the camera the atmosphere's view volumes were last built for, and
 ## (w) its altitude above the sea as they use it.
 var _atmosphere_observer := Vector4.ZERO
@@ -580,6 +584,12 @@ func get_moon_visibility() -> float:
 	return _moon_visibility
 
 
+## How much of the moon reaches the sea: the share of its disk above the horizon
+## times the share the clouds over it let through.
+func get_moon_light_visibility() -> float:
+	return _moon_visibility * _cloud_light.w
+
+
 ## Lit share of the moon's disk: 0 new moon, 1 full moon.
 func get_moon_phase() -> float:
 	return _moon_phase
@@ -722,6 +732,49 @@ func get_scene_illuminance() -> float:
 ## sky's radiance map. Negative until it has been measured once, and without the atmosphere.
 func get_sky_irradiance() -> float:
 	return _sky_irradiance
+
+
+## 2D camera-centred cloud weather map (coverage, type, density, warp), or null without clouds.
+func get_cloud_weather_texture() -> Texture2D:
+	return _cloud_renderer.weather_texture if _cloud_renderer else null
+
+
+## Cloud shadow projection parameters: xy map centre (world XZ), z = 1 / map extent (1/m),
+## w = cloud layer mid altitude above sea level (m). Read every frame when clouds are on.
+func get_cloud_shadow_params() -> Vector4:
+	if _cloud_renderer == null or _cloud_state == null:
+		return Vector4.ZERO
+	var cam := _get_cloud_camera_position()
+	return Vector4(cam.x, cam.z, 1.0 / (_cloud_renderer.max_distance * 2.0), _cloud_state.base_altitude + 0.5 * _cloud_state.thickness)
+
+
+## Cloud shadow optical depth scale (x) and the camera's cloud transmittance (y) already
+## applied to the scene's directional light, so surfaces can modulate shadows spatially.
+func get_cloud_shadow_scale() -> Vector2:
+	if _cloud_renderer == null or _cloud_state == null:
+		return Vector2(0.0, 1.0)
+	var cam_trans := _cloud_light.x if _sun_direction.y >= MOON_KEY_SUN_HEIGHT else _cloud_light.y
+	return Vector2(GRECloudRenderer.BASE_EXTINCTION * _cloud_state.density * _cloud_state.thickness * 0.45, cam_trans)
+
+
+## RGB sky irradiance (scene units, unexposed, no sun or moon disk) on a level surface at
+## the active camera. Negative channels until measured once, and without the atmosphere.
+func get_sky_irradiance_color() -> Color:
+	return _sky_irradiance_color
+
+
+## Total RGB irradiance (scene units, unexposed) on a level surface at the sea: direct sun
+## and moon through the clouds over the sea plus the sky's own irradiance. Negative x until
+## the sky light has been measured once.
+func get_surface_irradiance_color() -> Vector3:
+	var sun_direct := _sun_transmittance * (PI * _get_sun_energy() * _cloud_light.z * maxf(_sun_direction.y, 0.0))
+	var moon_direct := _moon_transmittance * (PI * _get_moon_energy() * _cloud_light.w * maxf(_moon_direction.y, 0.0))
+	var direct := Vector3(sun_direct.r + moon_direct.r, sun_direct.g + moon_direct.g, sun_direct.b + moon_direct.b)
+	if _atmosphere_renderer == null:
+		return direct
+	if _sky_irradiance_color.r < 0.0:
+		return Vector3(-1.0, -1.0, -1.0)
+	return direct + Vector3(_sky_irradiance_color.r, _sky_irradiance_color.g, _sky_irradiance_color.b)
 
 
 ## Lux of a scene irradiance of 1 (a light of energy 1 / pi facing the surface; a white
@@ -1035,12 +1088,21 @@ func _get_aerial_perspective_effect() -> GREAerialPerspectiveEffect:
 
 
 ## Tells the sky the camera is under the water (GREOceanSystem does, by the waves over the
-## camera): the clouds are then left off the screen. Seen through the water's surface, the
-## sky comes from the cloud cubemap.
+## camera): the screen-space clouds and aerial perspective are then skipped. Seen through
+## the water's surface, the sky comes from the cloud cubemap.
 func set_camera_underwater(underwater : bool) -> void:
+	_camera_underwater = underwater
 	var cloud_effect := _get_cloud_effect()
 	if cloud_effect:
 		cloud_effect.set_parameters({&"camera_underwater": underwater})
+	var aerial_effect := _get_aerial_perspective_effect()
+	if aerial_effect:
+		aerial_effect.set_parameters({&"camera_underwater": underwater})
+
+
+## Whether the camera is currently reported underwater via set_camera_underwater().
+func is_camera_underwater() -> bool:
+	return _camera_underwater
 
 
 func _get_cloud_effect() -> GREVolumetricCloudEffect:
@@ -1090,6 +1152,7 @@ func _update_environment(sun_direction : Vector3, moon_direction : Vector3, sun_
 	shader_material.set_shader_parameter(&"milky_way_basis", get_star_basis())
 	shader_material.set_shader_parameter(&"milky_way_scale", MILKY_WAY_UNIT * get_star_radiance_scale())
 	_radiance_observer_altitude = _get_atmosphere_observer_altitude()
+	_radiance_exposure = _exposure
 
 
 ## Creates the starfield child once and (re)builds its mesh from star_catalog.
@@ -1493,9 +1556,10 @@ func _process_clouds(delta : float) -> void:
 	_cloud_renderer.view_steps = cloud_view_steps
 	_cloud_renderer.light_steps = cloud_light_steps
 	_cloud_renderer.max_distance = cloud_max_distance
+	var exposure_ratio := _exposure / _previous_exposure if _previous_exposure > 0.0 else 1.0
 	var camera_position := _get_cloud_camera_position()
 	_cloud_renderer.render(Vector3(camera_position.x, camera_position.y - sea_level, camera_position.z), _cloud_state,
-		_cloud_wind_offset, _cloud_evolution_time, light_direction, light_color, _atmosphere_renderer.get_top_altitude(), _haze_wavelength_exponent, cloud_ambient_intensity)
+		_cloud_wind_offset, _cloud_evolution_time, light_direction, light_color, _atmosphere_renderer.get_top_altitude(), _haze_wavelength_exponent, cloud_ambient_intensity * exposure_ratio, exposure_ratio)
 
 	# Re-sending the parameters once per full refresh also makes the sky
 	# re-render its radiance map, so ambient light and reflections follow the clouds.
@@ -1527,6 +1591,7 @@ func _push_cloud_material_parameters() -> void:
 		RenderingServer.material_set_param(sky_rid, &"cloud_base_altitude", _cloud_state.base_altitude)
 		RenderingServer.material_set_param(sky_rid, &"cloud_top_altitude", _cloud_state.base_altitude + _cloud_state.thickness)
 	_radiance_observer_altitude = _get_atmosphere_observer_altitude()
+	_radiance_exposure = _exposure
 
 
 func _setup_atmosphere() -> void:
@@ -1581,6 +1646,7 @@ func _release_atmosphere() -> void:
 	var renderer := _atmosphere_renderer
 	_atmosphere_renderer = null
 	_sky_irradiance = -1.0
+	_sky_irradiance_color = Color(-1.0, -1.0, -1.0)
 	# Nothing measures the clouds without the atmosphere's passes.
 	_cloud_light_target = Vector4.ONE
 	# Sky sources' consumers (the ocean) drop the sea-level volumes on this signal.
@@ -1632,7 +1698,8 @@ func _on_camera_sky_light_read(renderer : GREAtmosphereRenderer, exposure : floa
 	if renderer != _atmosphere_renderer:
 		return
 	var floats := data.to_float32_array()
-	_sky_irradiance = Vector3(floats[8], floats[9], floats[10]).dot(LUMINANCE_WEIGHTS) / exposure
+	_sky_irradiance_color = Color(floats[8], floats[9], floats[10]) / exposure
+	_sky_irradiance = _luminance(_sky_irradiance_color)
 	# Key and secondary light, to the camera (12, 13) and to the sea (14, 15).
 	var cloud_light := Vector4(floats[12], floats[13], floats[14], floats[15]).clamp(Vector4.ZERO, Vector4.ONE)
 	_cloud_light_target = cloud_light if sun_is_key else Vector4(cloud_light.y, cloud_light.x, cloud_light.w, cloud_light.z)
@@ -1642,9 +1709,16 @@ func _on_camera_sky_light_read(renderer : GREAtmosphereRenderer, exposure : floa
 func _update_exposure() -> void:
 	var camera := _get_render_camera()
 	var attributes : CameraAttributes = camera.attributes if camera and camera.attributes else get_world_3d().camera_attributes
-	_exposure = attributes.exposure_multiplier if attributes else 1.0
+	var new_exposure := attributes.exposure_multiplier if attributes else 1.0
+	_previous_exposure = _exposure if _exposure > 0.0 else new_exposure
+	_exposure = new_exposure
 	if _global_atmosphere_owner == self:
 		RenderingServer.global_shader_parameter_set(GREAtmosphereGlobals.EXPOSURE, _exposure)
+	# sky.gdshader divides AT_CUBEMAP_PASS by atmosphere_exposure, so refresh the radiance
+	# map whenever exposure shifts; otherwise ambient light on water/hulls drifts by
+	# E_now / E_baked and snaps every 16 frames or every 2 m of camera altitude.
+	if _radiance_exposure > 0.0 and absf(_exposure - _radiance_exposure) > 0.01 * _radiance_exposure:
+		_refresh_sky_radiance()
 
 
 ## The camera altitude the atmosphere's camera volume is built for (0 without one).
@@ -1659,6 +1733,7 @@ func _get_atmosphere_observer_altitude() -> float:
 ## it change. Re-sending a sky parameter makes it render the radiance map again.
 func _refresh_sky_radiance() -> void:
 	_radiance_observer_altitude = _get_atmosphere_observer_altitude()
+	_radiance_exposure = _exposure
 	var material := _get_sky_material()
 	if material:
 		RenderingServer.material_set_param(material.get_rid(), &"sun_direction", _sun_direction)

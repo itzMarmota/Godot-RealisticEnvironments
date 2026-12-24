@@ -12,10 +12,11 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
 ## How it works
 
 - **One sea state, several tiles.** A `GREWaveSpectrum` describes the sea: a
-  wind-driven JONSWAP spectrum, corrected for water depth (TMA). The
-  `GREWaveCascade`s are FFT tiles of this spectrum at different sizes (default
-  250, 37 and 9 m). Each tile draws only its own band of wavelengths, so
-  together they draw the spectrum exactly once, from long swell to short chop.
+  wind-driven JONSWAP spectrum, corrected for water depth (TMA), plus an
+  optional independent ocean swell train. The `GREWaveCascade`s are FFT tiles of
+  this spectrum at different sizes (default 280, 83, 23 and 7 m). Each tile
+  draws only its own band of wavelengths, so together they draw the spectrum
+  exactly once, from long swell to short chop.
 - **GPU wave synthesis.** Compute shaders advance each cascade's spectrum to
   the current time and run an inverse FFT. The output is a displacement map
   and a normal map (slopes and foam) with full mip chains. Small tiles update
@@ -77,7 +78,7 @@ The sea lies at `water_level`. The node's own transform is ignored.
 | Group | Contents |
 | --- | --- |
 | `water_level` | Height of the still water. |
-| Waves | `spectrum`: wind (used without a wind source), `fetch_length` (the sea stops growing once fully developed), `water_depth`, `swell`, `spread`, `detail`, `displacement_scale` (1 = physical height, as the demo uses), and how fast the sea follows changes. Save one as a `.tres` to reuse a sea state. `cascades` (at most 8): `tile_length`, plus foam (`whitecap`, `foam_generation`, `foam_lifetime`). Use tile lengths that don't divide each other, the largest at least 1.5 times the peak wavelength (the ocean warns otherwise). Retune `whitecap` after changing `displacement_scale`. |
+| Waves | `spectrum`: wind (used without a wind source), `fetch_length` (the sea stops growing once fully developed), `water_depth`, `swell`, `spread`, `detail`, `displacement_scale` (1 = physical height, as the demo uses), `choppiness`, `wave_skewness` (downwind crest pitch), optional secondary swell (`swell_height`, `swell_direction`, `swell_period`, `swell_spread`), and how fast the sea follows changes. Save one as a `.tres` to reuse a sea state. `cascades` (at most 8): `tile_length`, plus foam (`whitecap`, `foam_generation`, `foam_lifetime`). Use tile lengths that don't divide each other, the largest at least 1.5 times the peak wavelength (the ocean warns otherwise). Retune `whitecap` after changing `displacement_scale`. |
 | Water | `water_absorption`, `water_scattering`, `water_scattering_anisotropy`: the only source of the water's colour. |
 | Surface | `clear_roughness`, `short_wave_slope_scale` (wind ripples too small to simulate), `normal_scale` (1 = physical slopes). |
 | Foam | `foam_color`, `foam_intensity`, `foam_roughness`, the foam pattern texture and its tile size. |

@@ -15,7 +15,7 @@
 // a level surface; and the softening of the focus singularity (peak about 1 / it).
 #define SUN_ANGULAR_DIAMETER 0.0093
 #define CAUSTIC_CLEAR_SKY_DIRECT_SHARE 0.8
-#define CAUSTIC_SOFTENING 0.12
+#define CAUSTIC_SOFTENING 0.28
 // Mean cosine of the downwelling light's directions below the surface (about 0.8 under a
 // high sun): its diffuse attenuation is K_d = (a + bb) / mean cosine (Kirk 1984).
 #define WATER_DOWNWELLING_MEAN_COSINE 0.8
@@ -43,6 +43,11 @@ vec3 water_backscattering() {
 
 vec3 underwater_attenuation() {
 	return water_absorption + water_scattering + WATER_MOLECULAR_SCATTERING + vec3(underwater_churn);
+}
+
+/* Diffuse downwelling attenuation K_d (1/m; Kirk 1984) plus churn. */
+vec3 underwater_downwelling() {
+	return (water_absorption + water_backscattering()) / WATER_DOWNWELLING_MEAN_COSINE + WATER_CHURN_DOWNWELLING * underwater_churn;
 }
 
 /* The light scattered toward a viewer by the churn, per unit of irradiance and of path
@@ -89,10 +94,15 @@ float slope_variance_within(vec2 rest_xz, float width) {
 		vec4 blend_state = spectrum_blend_states[i];
 		float texel = 1.0 / (map_size * max(scales.x, scales.y));
 		float lod = log2(max(width / texel, 1.0));
-		vec4 a = textureLod(normals_a, vec3(rest_xz * scales.xy, blend_state.x), lod);
-		vec4 b = textureLod(normals_b, vec3(rest_xz * scales.xy, blend_state.x), lod);
-		vec4 m = mix(a, b, wave_frame_blends[i].x);
+		float b_weight = wave_frame_blends[i].x;
+		vec3 coords = vec3(rest_xz * scales.xy, blend_state.x);
+		vec4 m = mix(textureLod(normals_a, coords, lod), textureLod(normals_b, coords, lod), b_weight);
 		variance += max(m.z - dot(m.xy, m.xy), 0.0) * blend_state.z * blend_state.z;
+		if (blend_state.w > 0.0) {
+			coords.z = blend_state.y;
+			vec4 p = mix(textureLod(normals_a, coords, lod), textureLod(normals_b, coords, lod), b_weight);
+			variance += max(p.z - dot(p.xy, p.xy), 0.0) * blend_state.w * blend_state.w;
+		}
 	}
 	return variance * normal_scale * normal_scale;
 }
@@ -164,7 +174,7 @@ vec3 underwater_sun_source(vec3 direction, vec3 to_sun, float sun_visibility, ou
  */
 vec3 underwater_path_light(vec3 direction, float depth, float path, vec3 irradiance, vec3 to_sun, float sun_visibility) {
 	vec3 attenuation = underwater_attenuation();
-	vec3 downwelling = (water_absorption + water_backscattering()) / WATER_DOWNWELLING_MEAN_COSINE + WATER_CHURN_DOWNWELLING * underwater_churn;
+	vec3 downwelling = underwater_downwelling();
 	vec3 rate = max(attenuation - downwelling * direction.y, vec3(1e-4));
 	vec3 integral = (vec3(1.0) - exp(-rate * path)) / rate;
 	vec3 sun_in_water;
@@ -230,23 +240,79 @@ float interleaved_gradient_noise(vec2 pixel) {
 }
 
 /*
+ * World-space wave height offset above water_level at world XZ, inverting the
+ * horizontal Gerstner displacement over 2 iterations and adding interactive waves.
+ * Requires displacements_a/b, interaction_enabled, interaction_map, interaction_window.
+ */
+vec3 _sample_wave_displacement_mip0(vec2 rest_xz) {
+	vec3 disp = vec3(0.0);
+	uint cascade_count = min(uint(num_cascades), uint(fragment_cascade_limit));
+	for (uint i = 0U; i < cascade_count; ++i) {
+		vec4 scales = map_scales[i];
+		if (scales.z == 0.0) {
+			continue;
+		}
+		vec4 blend_state = spectrum_blend_states[i];
+		float b_weight = wave_frame_blends[i].x;
+		vec3 coords = vec3(rest_xz * scales.xy, blend_state.x);
+		vec3 d = mix(textureLod(displacements_a, coords, 0.0).xyz, textureLod(displacements_b, coords, 0.0).xyz, b_weight) * blend_state.z;
+		if (blend_state.w > 0.0) {
+			coords.z = blend_state.y;
+			d += mix(textureLod(displacements_a, coords, 0.0).xyz, textureLod(displacements_b, coords, 0.0).xyz, b_weight) * blend_state.w;
+		}
+		disp += d * scales.z;
+	}
+	return disp;
+}
+
+float wave_surface_height(vec2 world_xz) {
+	vec2 rest = world_xz;
+	vec3 disp = _sample_wave_displacement_mip0(rest);
+	rest = world_xz - disp.xz;
+	disp = _sample_wave_displacement_mip0(rest);
+	float h = disp.y;
+	if (interaction_enabled) {
+		vec2 offset = abs(rest - interaction_window.xy) / interaction_window.z;
+		float fade = 1.0 - smoothstep(0.8, 1.0, max(offset.x, offset.y));
+		h += textureLod(interaction_map, rest * interaction_window.w, 0.0).x * fade;
+	}
+	return h;
+}
+
+/*
+ * Direct-light caustic multiplier on an underwater surface at hit_world (normal hit_normal,
+ * depth object_depth below the wave surface) from light direction to_light.
+ */
+float underwater_caustic_factor(vec3 hit_world, vec3 hit_normal, float object_depth, vec3 to_light, float light_visibility, float pixel_footprint) {
+	if (object_depth <= 0.0 || light_visibility <= 0.0 || to_light.y <= 0.0 || num_cascades == 0) {
+		return 1.0;
+	}
+	vec3 light_in_water = -refract(-to_light, vec3(0.0, 1.0, 0.0), 1.0 / WATER_IOR);
+	float cos_t = max(light_in_water.y, 0.05);
+	float sun_path = object_depth / cos_t;
+	float k = 1.0 - to_light.y / (WATER_IOR * cos_t);
+	vec2 entry_rest = hit_world.xz + light_in_water.xz * sun_path;
+	float blur = max(SUN_ANGULAR_DIAMETER * sun_path, pixel_footprint);
+	float focus = caustic_focus(entry_rest, sun_path, k, blur);
+	float facing = max(dot(hit_normal, light_in_water), 0.0);
+	return mix(1.0, focus, CAUSTIC_CLEAR_SKY_DIRECT_SHARE * light_visibility * facing);
+}
+
+/*
  * Light shafts: the waves above focus and spread the sun's light in the water
  * (caustic_focus()), so its single scattering along an underwater ray (from origin, in
  * direction, `path` meters long) is uneven. Returns what that adds to its mean (in
  * underwater_path_light()), unexposed: marched over the near SHAFT_DISTANCE meters in
- * underwater_shaft_steps jittered steps (0: none). The shafts are blurred across by the sun's disk over the
- * light's path and by the pixel (pixel_angle, rad) over the distance, and by the mixing
- * of the slopes (caustic_focus()), estimated once at the march's middle and scaled with
- * the light's path. water_level: the includer's uniform.
+ * underwater_shaft_steps jittered steps (0: none).
  */
-vec3 underwater_shafts(vec3 origin, vec3 direction, float path, vec3 irradiance, vec3 to_sun, float sun_visibility, float pixel_angle, float jitter) {
+vec3 underwater_shafts(vec3 origin, vec3 direction, float path, float surface_height, vec3 irradiance, vec3 to_sun, float sun_visibility, float pixel_angle, float jitter) {
 	vec3 sun_in_water;
 	vec3 sun_source = underwater_sun_source(direction, to_sun, sun_visibility, sun_in_water);
 	if (sun_source == vec3(0.0) || num_cascades == 0 || underwater_shaft_steps <= 0) {
 		return vec3(0.0);
 	}
 	vec3 attenuation = underwater_attenuation();
-	vec3 downwelling = (water_absorption + water_backscattering()) / WATER_DOWNWELLING_MEAN_COSINE + WATER_CHURN_DOWNWELLING * underwater_churn;
+	vec3 downwelling = underwater_downwelling();
 	// Looking away from the sun its forward lobe sends little light: skip what cannot show.
 	float diffuse_source = (water_subsurface_reflectance() * (attenuation + downwelling) + underwater_churn_source()).g;
 	float sun_share = sun_source.g / max(sun_source.g + diffuse_source, 1e-8);
@@ -259,7 +325,7 @@ vec3 underwater_shafts(vec3 origin, vec3 direction, float path, vec3 irradiance,
 	float step_length = min(path, SHAFT_DISTANCE) / float(underwater_shaft_steps);
 	// The mixing blur per meter of the light's path, at the march's middle.
 	vec3 middle = origin + direction * (0.5 * step_length * float(underwater_shaft_steps));
-	float middle_path = max(water_level - middle.y, 0.1) / cos_t;
+	float middle_path = max(surface_height - middle.y, 0.1) / cos_t;
 	vec2 middle_entry = middle.xz + sun_in_water.xz * middle_path;
 	float mixing = middle_path * k * sqrt(slope_variance_within(middle_entry, 1.0e6));
 	mixing = middle_path * k * sqrt(slope_variance_within(middle_entry, max(mixing, SUN_ANGULAR_DIAMETER * middle_path)));
@@ -268,7 +334,7 @@ vec3 underwater_shafts(vec3 origin, vec3 direction, float path, vec3 irradiance,
 	for (int i = 0; i < underwater_shaft_steps; ++i) {
 		float t = (float(i) + jitter) * step_length;
 		vec3 point = origin + direction * t;
-		float point_depth = water_level - point.y;
+		float point_depth = surface_height - point.y;
 		if (point_depth <= 0.0) {
 			break;
 		}

@@ -39,6 +39,6 @@ void main() {
 		color = vec4(0.0);
 	}
 	imageStore(capture_image, pixel, color);
-	// 0 where there is no (opaque) geometry: the background or clipped pixels.
-	imageStore(distance_image, pixel, vec4(color.a > 0.5 ? distance(world_position, params.camera_position) : 0.0));
+	// 0 where there is no reflected geometry: the background or clipped pixels.
+	imageStore(distance_image, pixel, vec4(color.a > 0.01 ? distance(world_position, params.camera_position) : 0.0));
 }

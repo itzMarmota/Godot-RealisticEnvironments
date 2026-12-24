@@ -33,6 +33,8 @@ var unpack_sets : Array[Array] = []
 ## mip_sets[output][layer][step]: the descriptor set of mip_chain.glsl's step-th
 ## dispatch (source level and the levels it writes, both maps).
 var mip_sets : Array[Array] = []
+## variance_mip_sets[output][layer][step]: mip_chain.glsl sets for variance_map (z = 0).
+var variance_mip_sets : Array[Array] = []
 ## Per mip_chain step: [source level, levels written].
 var mip_steps : Array[Vector2i] = []
 ## Levels of the displacement and normal map mip chains (down to 1x1).
@@ -86,22 +88,27 @@ func init_gpu(size : int, num_cascades : int) -> void:
 	output_descriptors.clear()
 	unpack_sets.clear()
 	mip_sets.clear()
+	variance_mip_sets.clear()
 	var output_usage := RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 	for i in range(2):
 		var displacement_map := context.create_texture(dims, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, output_usage, spectrum_layer_capacity, [], mip_count)
 		var normal_map := context.create_texture(dims, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, output_usage, spectrum_layer_capacity, [], mip_count)
+		var variance_map := context.create_texture(dims, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, output_usage, spectrum_layer_capacity, [], mip_count)
 		# Start from zero: a cascade's first update reads the other output's foam,
 		# and until its second update the other output (sampled, with weight 0, by
 		# the surface queries) was never written.
 		# Uninitialized memory can hold NaN, which nothing recovers from.
 		context.device.texture_clear(displacement_map.rid, Color(0, 0, 0, 0), 0, mip_count, 0, spectrum_layer_capacity)
 		context.device.texture_clear(normal_map.rid, Color(0, 0, 0, 0), 0, mip_count, 0, spectrum_layer_capacity)
+		context.device.texture_clear(variance_map.rid, Color(0, 0, 0, 0), 0, mip_count, 0, spectrum_layer_capacity)
 		output_descriptors.push_back({
 			&'displacement_map': displacement_map,
 			&'normal_map': normal_map,
+			&'variance_map': variance_map,
 			# views[layer][mip]: storage bindings need single-level views.
 			&'displacement_views': _create_layer_mip_views(displacement_map),
 			&'normal_views': _create_layer_mip_views(normal_map),
+			&'variance_views': _create_layer_mip_views(variance_map),
 		})
 
 	var spectrum_compute_set := context.create_descriptor_set([descriptors[&'spectrum']], spectrum_compute_shader, 0)
@@ -115,12 +122,15 @@ func init_gpu(size : int, num_cascades : int) -> void:
 		var previous_output := output_descriptors[(i + 1) % output_descriptors.size()]
 		var output_unpack_sets : Array[RID] = []
 		var output_mip_sets : Array[Array] = []
+		var output_variance_mip_sets : Array[Array] = []
 		for layer in spectrum_layer_capacity:
 			var displacement_views : Array = output[&'displacement_views'][layer]
 			var normal_views : Array = output[&'normal_views'][layer]
+			var variance_views : Array = output[&'variance_views'][layer]
 			var previous_normal_views : Array = previous_output[&'normal_views'][layer]
-			output_unpack_sets.push_back(context.create_descriptor_set([displacement_views[0], normal_views[0], previous_normal_views[0]], fft_unpack_shader, 0))
+			output_unpack_sets.push_back(context.create_descriptor_set([displacement_views[0], normal_views[0], previous_normal_views[0], variance_views[0]], fft_unpack_shader, 0))
 			var layer_mip_sets : Array[RID] = []
+			var layer_variance_mip_sets : Array[RID] = []
 			for step in mip_steps:
 				var chain : Array[GRERenderingContext.Descriptor] = []
 				for views in [displacement_views, normal_views]:
@@ -129,13 +139,23 @@ func init_gpu(size : int, num_cascades : int) -> void:
 						# Slots past the levels written repeat the last one (never written).
 						chain.push_back(views[step.x + mini(level + 1, step.y)])
 				layer_mip_sets.push_back(context.create_descriptor_set(chain, mip_chain_shader, 0))
+				var var_chain : Array[GRERenderingContext.Descriptor] = []
+				for _slot in 2:
+					var_chain.push_back(variance_views[step.x])
+					for level in MIP_LEVELS_PER_DISPATCH:
+						var_chain.push_back(variance_views[step.x + mini(level + 1, step.y)])
+				layer_variance_mip_sets.push_back(context.create_descriptor_set(var_chain, mip_chain_shader, 0))
 			output_mip_sets.push_back(layer_mip_sets)
+			output_variance_mip_sets.push_back(layer_variance_mip_sets)
 		unpack_sets.push_back(output_unpack_sets)
 		mip_sets.push_back(output_mip_sets)
+		variance_mip_sets.push_back(output_variance_mip_sets)
 	descriptors[&'displacement_map_a'] = output_descriptors[0][&'displacement_map']
 	descriptors[&'displacement_map_b'] = output_descriptors[1][&'displacement_map']
 	descriptors[&'normal_map_a'] = output_descriptors[0][&'normal_map']
 	descriptors[&'normal_map_b'] = output_descriptors[1][&'normal_map']
+	descriptors[&'variance_map_a'] = output_descriptors[0][&'variance_map']
+	descriptors[&'variance_map_b'] = output_descriptors[1][&'variance_map']
 
 	# --- COMPUTE PIPELINE CREATION ---
 	@warning_ignore("integer_division")
@@ -151,11 +171,14 @@ func init_gpu(size : int, num_cascades : int) -> void:
 	pipelines[&'transpose'] = context.create_pipeline([groups_32, groups_32, SPECTRA_PER_SLOT], [transpose_set], transpose_shader)
 	pipelines[&'fft_unpack'] = context.create_pipeline([groups_16, groups_16, 1], [unpack_sets[0][0], fft_buffer_set], fft_unpack_shader)
 	var mip_pipelines : Array[Callable] = []
+	var variance_mip_pipelines : Array[Callable] = []
 	for step in mip_steps:
-		# Workgroups cover the first level written; z: displacement, normal map.
+		# Workgroups cover the first level written; z: displacement, normal map (1 for variance_map).
 		var groups := ceili((map_size >> (step.x + 1)) / 16.0)
 		mip_pipelines.push_back(context.create_pipeline([groups, groups, 2], [mip_sets[0][0][0]], mip_chain_shader))
+		variance_mip_pipelines.push_back(context.create_pipeline([groups, groups, 1], [variance_mip_sets[0][0][0]], mip_chain_shader))
 	pipelines[&'mip_chain'] = mip_pipelines
+	pipelines[&'variance_mip_chain'] = variance_mip_pipelines
 
 	# We only need to generate butterfly factors once for each map_size.
 	var compute_list := context.compute_list_begin()
@@ -164,18 +187,18 @@ func init_gpu(size : int, num_cascades : int) -> void:
 
 ## Computes the cascade's next frame (at state.time; call state.advance() first)
 ## into the output that does not hold its newest frame, which it then becomes.
-## displacement_scale is GREWaveSpectrum.displacement_scale.
-func update_cascade(cascade_index : int, cascade : GREWaveCascade, state : GREWaveCascadeState, displacement_scale : float) -> void:
+## displacement_scale, choppiness and skewness come from GREWaveSpectrum.
+func update_cascade(cascade_index : int, cascade : GREWaveCascade, state : GREWaveCascadeState, displacement_scale : float, choppiness := 1.0, skewness := Vector2.ZERO) -> void:
 	assert(context != null, "GREWaveGenerator.update_cascade() called before init_gpu().")
 	assert(cascade_index < cascade_capacity, "More cascades than the generator was initialized for.")
 	var write_output := 1 - cascade_newest_output[cascade_index]
 	var compute_list := context.compute_list_begin()
 	for slot in state.get_slots_to_update():
-		_update_spectrum_slot(compute_list, cascade_index, slot, cascade, state, displacement_scale, write_output)
+		_update_spectrum_slot(compute_list, cascade_index, slot, cascade, state, displacement_scale, choppiness, skewness, write_output)
 	context.compute_list_end()
 	cascade_newest_output[cascade_index] = write_output
 
-func _update_spectrum_slot(compute_list : int, cascade_index : int, slot : int, cascade : GREWaveCascade, state : GREWaveCascadeState, displacement_scale : float, write_output : int) -> void:
+func _update_spectrum_slot(compute_list : int, cascade_index : int, slot : int, cascade : GREWaveCascade, state : GREWaveCascadeState, displacement_scale : float, choppiness : float, skewness : Vector2, write_output : int) -> void:
 	var spectrum_layer := cascade_index * SPECTRUM_SLOT_COUNT + slot
 	var inputs := state.get_slot_inputs(slot)
 	var tile_length := cascade.tile_length
@@ -185,7 +208,10 @@ func _update_spectrum_slot(compute_list : int, cascade_index : int, slot : int, 
 	if state.is_slot_dirty(slot):
 		var alpha := JONSWAP_alpha(inputs.wind_speed, inputs.fetch_length*1e3)
 		var omega := JONSWAP_peak_angular_frequency(inputs.wind_speed, inputs.fetch_length*1e3)
-		pipelines[&'spectrum_compute'].call(context, compute_list, GRERenderingContext.create_push_constant([state.spectrum_seed.x, state.spectrum_seed.y, tile_length, tile_length, alpha, omega, inputs.wind_speed, deg_to_rad(inputs.wind_direction), inputs.water_depth, inputs.swell, inputs.detail, inputs.spread, spectrum_layer, state.wavenumber_band.x, state.wavenumber_band.y]))
+		var swell_omega := TAU / inputs.swell_period
+		# JONSWAP (gamma=3.3) total variance m0 ~= 0.304 * alpha * G^2 / omega_p^4; H_s = 4 * sqrt(m0).
+		var swell_alpha := (inputs.swell_height * inputs.swell_height * pow(swell_omega, 4.0)) / (16.0 * 0.304 * G * G) if inputs.swell_height > 0.0 else 0.0
+		pipelines[&'spectrum_compute'].call(context, compute_list, GRERenderingContext.create_push_constant([state.spectrum_seed.x, state.spectrum_seed.y, tile_length, tile_length, alpha, omega, inputs.wind_speed, deg_to_rad(inputs.wind_direction), inputs.water_depth, inputs.swell, inputs.detail, inputs.spread, spectrum_layer, state.wavenumber_band.x, state.wavenumber_band.y, swell_alpha, swell_omega, deg_to_rad(inputs.swell_direction), inputs.swell_spread]))
 		state.mark_slot_clean(slot)
 		context.compute_list_add_barrier(compute_list)
 	pipelines[&'spectrum_modulate'].call(context, compute_list, GRERenderingContext.create_push_constant([tile_length, tile_length, inputs.water_depth, fposmod(state.time, WAVE_REPEAT_SECONDS), spectrum_layer, slot]))
@@ -204,13 +230,14 @@ func _update_spectrum_slot(compute_list : int, cascade_index : int, slot : int, 
 	context.compute_list_add_barrier(compute_list)
 
 	## --- DISPLACEMENT/NORMAL MAP UPDATE ---
-	pipelines[&'fft_unpack'].call(context, compute_list, GRERenderingContext.create_push_constant([slot, cascade.whitecap, state.foam_grow_rate, state.foam_decay_rate, displacement_scale, state.foam_shift.x, state.foam_shift.y]), [unpack_sets[write_output][spectrum_layer], fft_buffer_set])
+	pipelines[&'fft_unpack'].call(context, compute_list, GRERenderingContext.create_push_constant([slot, cascade.whitecap, state.foam_grow_rate, state.foam_decay_rate, displacement_scale, state.foam_shift.x, state.foam_shift.y, choppiness, skewness.x, skewness.y]), [unpack_sets[write_output][spectrum_layer], fft_buffer_set])
 
-	## --- MIP CHAINS (displacement and normal maps of this layer, up to five levels a dispatch) ---
+	## --- MIP CHAINS (displacement, normal and variance maps of this layer, up to five levels a dispatch) ---
 	for step in mip_steps.size():
 		context.compute_list_add_barrier(compute_list)
 		var push_constant := GRERenderingContext.create_push_constant([map_size >> mip_steps[step].x, mip_steps[step].y])
 		pipelines[&'mip_chain'][step].call(context, compute_list, push_constant, [mip_sets[write_output][spectrum_layer][step]])
+		pipelines[&'variance_mip_chain'][step].call(context, compute_list, push_constant, [variance_mip_sets[write_output][spectrum_layer][step]])
 
 ## views[layer][mip] of a texture array, for storage bindings.
 func _create_layer_mip_views(texture : GRERenderingContext.Descriptor) -> Array[Array]:

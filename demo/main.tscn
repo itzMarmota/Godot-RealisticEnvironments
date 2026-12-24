@@ -26,6 +26,7 @@ lunar_age_days = 0.0
 cloud_wind_source_path = NodePath("../WindSystem")
 
 [node name="ExposureController" type="Node" parent="." unique_id=1520734419]
+process_priority = -10
 script = ExtResource("16_exposure")
 light_source_path = NodePath("../SkySystem")
 target_path = NodePath("../SkySystem/WorldEnvironment")
@@ -43,11 +44,9 @@ script = ExtResource("10_tfjfv")
 wind_direction = 0.0
 
 [node name="Water" parent="." unique_id=1159832475 instance=ExtResource("7_s0x5e")]
-process_physics_priority = 100
 gi_mode = 0
 wind_source_path = NodePath("../WindSystem")
 sky_source_path = NodePath("../SkySystem")
-mesh_base_cell_size = 1.0
 
 [node name="OceanDebugPanel" parent="." unique_id=900526538 instance=ExtResource("9_gb4mm")]
 visible = false
@@ -77,6 +76,7 @@ visible = false
 
 [node name="UnderwaterShowcase" parent="." unique_id=30121161 instance=ExtResource("17_underwater")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 6)
+visible = false
 
 [node name="Caravel" parent="." unique_id=1779372444 instance=ExtResource("13_floating_box")]
 transform = Transform3D(0.63730067, 0, -0.7706152, 0, 1, 0, 0.7706152, 0, 0.63730067, -13.774445, 0, -15.14146)

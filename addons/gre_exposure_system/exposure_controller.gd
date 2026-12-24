@@ -20,6 +20,15 @@ extends Node
 
 ## Grey card reflectance: the meter's middle grey.
 const GREY_REFLECTANCE := 0.18
+## Above-water view-glare reference reflectance: bright sky and sunlit clouds routinely
+## reach 0.6-1.2x a sunlit white diffuser, so adapt_to_view only pulls exposure down when
+## the view exceeds 2.0x that level (genuine glare like staring into a low sun or bright
+## moon halo), keeping sea brightness and color stable as camera pitch changes.
+const VIEW_GLARE_REFLECTANCE := 2.0
+## Linear value a 100 % white diffuser under metered daylight renders at before tonemapping
+## (AgX compresses 1.0 to ~80 % sRGB; 1.6 places sunlit white cleanly near ~88 % sRGB
+## while preserving highlight roll-off for sun glints and clouds).
+const WHITE_DIFFUSER_TARGET := 1.6
 ## Grey-card luminance (cd/m2) at and above which the eye counts as fully adapted, like
 ## a photograph: a bright overcast day.
 const DAYLIGHT_GREY_LUMINANCE := 1000.0
@@ -76,6 +85,9 @@ var _adapted_lux := -1.0
 
 
 func _ready() -> void:
+	# Run before GRESkySystem (0) and GREOceanSystem (100) so pre-exposed sky/cloud buffers
+	# and the water shader use this frame's exposure_multiplier with no 1-frame lag.
+	process_priority = -10
 	if Engine.is_editor_hint():
 		set_process(false)
 		return
@@ -186,7 +198,10 @@ func _process(delta : float) -> void:
 	if _view_meter:
 		var view_luminance := _view_meter.get_view_luminance()
 		if view_luminance > 0.0:
-			lux = maxf(lux, view_luminance * PI / GREY_REFLECTANCE)
+			var underwater : bool = _light_source.has_method(&"is_camera_underwater") and bool(_light_source.call(&"is_camera_underwater"))
+			var reflectance := GREY_REFLECTANCE if underwater else VIEW_GLARE_REFLECTANCE
+			var view_lux := view_luminance * PI / reflectance
+			lux = view_lux if underwater else maxf(lux, view_lux)
 	lux = clampf(lux, DARKEST_GREY_LUMINANCE * PI / GREY_REFLECTANCE, BRIGHTEST_ILLUMINANCE)
 	if _adapted_lux < 0.0:
 		_adapted_lux = lux
@@ -210,7 +225,7 @@ func _process(delta : float) -> void:
 ## its irradiance 1): a white diffuser in that light (radiance irradiance / pi) renders
 ## at 1, dimmed in dim light by perceptual adaptation.
 func _get_exposure(lux : float, unit_lux : float) -> float:
-	var exposure := PI * unit_lux / lux * pow(2.0, exposure_compensation_ev)
+	var exposure := WHITE_DIFFUSER_TARGET * PI * unit_lux / lux * pow(2.0, exposure_compensation_ev)
 	if perceptual_adaptation:
 		var grey_luminance := GREY_REFLECTANCE * lux / PI
 		exposure *= minf(_lightness_key(grey_luminance) / _lightness_key(DAYLIGHT_GREY_LUMINANCE), 1.0)

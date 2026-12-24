@@ -1,3 +1,8 @@
+#[versions]
+
+raymarch = "";
+rescale = "#define RESCALE_ONLY";
+
 #[compute]
 #version 450
 /**
@@ -16,8 +21,43 @@
  * the per-frame jitter this averages several sub-texel rays.
  *
  * Output texel: rgb = in-scattered radiance (premultiplied), a = opacity, as seen at
- * the cloud.
+ * the cloud. The `rescale` version updates all mip-0 texels when camera exposure
+ * changes so history and untouched blocks stay synchronized with current exposure.
  */
+
+VERSION_DEFINES
+
+#ifdef RESCALE_ONLY
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform restrict imageCube cloud_image;
+
+layout(push_constant, std430) restrict readonly uniform PushConstants {
+	int face_size;
+	int face_mode;
+	float exposure_ratio;
+	float pad;
+} pc;
+
+const int SEA_FACES[5] = int[](0, 1, 2, 4, 5);
+
+void main() {
+	ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(texel, ivec2(pc.face_size)))) {
+		return;
+	}
+	int face = pc.face_mode == 0 ? SEA_FACES[gl_GlobalInvocationID.z] : int(gl_GlobalInvocationID.z);
+	if (pc.face_mode == 0 && face != 2 && texel.y > pc.face_size / 2 + 1) {
+		return;
+	}
+	ivec3 coordinate = ivec3(texel, face);
+	vec4 c = imageLoad(cloud_image, coordinate);
+	c.rgb *= pc.exposure_ratio;
+	imageStore(cloud_image, coordinate, c);
+}
+
+#else
 
 #define CLOUD_TRANSMITTANCE_BINDING 6
 #include "atmosphere_common.glslinc"
@@ -71,3 +111,5 @@ void main() {
 	vec4 history = imageLoad(cloud_image, coordinate);
 	imageStore(cloud_image, coordinate, mix(cloud, history, pc.history_weight));
 }
+
+#endif

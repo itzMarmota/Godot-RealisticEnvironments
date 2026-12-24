@@ -434,12 +434,20 @@ func _add_cascade_tabs(parent : VBoxContainer) -> void:
 	if water.wind_source_path.is_empty():
 		_add_bound_param(spectrum_tab, "Wind Speed", "Denotes the average wind speed above the water (in meters per second).\nIncreasing makes waves steeper and more 'chaotic'.", spectrum.wind_speed, 0.0001, 1000.0, 0.1, func(value : float) -> void: spectrum.wind_speed = value, true)
 		_add_bound_param(spectrum_tab, "Wind Direction", "Direction the wind blows toward (degrees, 0 = +Z, 90 = +X).", spectrum.wind_direction, -360.0, 360.0, 1.0, func(value : float) -> void: spectrum.wind_direction = value)
-	_add_bound_param(spectrum_tab, "Fetch Length", "Denotes the distance from shoreline (in kilometers).\nIncreasing makes waves steeper, but reduces their 'choppiness'.", spectrum.fetch_length, 0.0001, 10000.0, 1.0, func(value : float) -> void: spectrum.fetch_length = value, true)
+	_add_bound_param(spectrum_tab, "Fetch Length", "Denotes the distance from shoreline (in kilometers).\nIncreasing makes waves longer and taller up to a fully developed sea.", spectrum.fetch_length, 0.0001, 10000.0, 1.0, func(value : float) -> void: spectrum.fetch_length = value, true)
+	_add_bound_param(spectrum_tab, "Water Depth", "Mean water depth (m) for the finite-depth TMA spectrum.", spectrum.water_depth, 0.1, 1000.0, 1.0, func(value : float) -> void: spectrum.water_depth = value, true)
 	_add_bound_param(spectrum_tab, "Swell", "Modifies waves to clump in a more elongated, parallel manner.", spectrum.swell, 0.0, 2.0, 0.01, func(value : float) -> void: spectrum.swell = value)
 	_add_bound_param(spectrum_tab, "Spread", "Modifies how much wind and swell affect the direction of the waves.", spectrum.spread, 0.0, 1.0, 0.01, func(value : float) -> void: spectrum.spread = value)
 	_add_bound_param(spectrum_tab, "Detail", "Modifies the attenuation of high frequency waves.", spectrum.detail, 0.0, 1.0, 0.01, func(value : float) -> void: spectrum.detail = value)
 	_add_bound_param(spectrum_tab, "Displacement Scale", "Multiplies the waves' height and chop (1 = the spectrum's). Retune the cascades' whitecap with it.", spectrum.displacement_scale, 0.0, 4.0, 0.01, func(value : float) -> void: spectrum.displacement_scale = value, true)
+	_add_bound_param(spectrum_tab, "Choppiness", "Horizontal choppiness multiplier (1 = physical Gerstner). Higher sharpens crests.", spectrum.choppiness, 0.0, 2.0, 0.01, func(value : float) -> void: spectrum.choppiness = value)
+	_add_bound_param(spectrum_tab, "Wave Skewness", "Downwind forward pitch of wave crests (0 = symmetric).", spectrum.wave_skewness, 0.0, 0.6, 0.01, func(value : float) -> void: spectrum.wave_skewness = value)
 	_add_bound_param(spectrum_tab, "Normal Scale", "Multiplies the shaded wave slopes (1 = physical).", water.normal_scale, 0.0, 2.0, 0.01, func(value : float) -> void: water.normal_scale = value)
+	spectrum_tab.add_child(HSeparator.new())
+	_add_bound_param(spectrum_tab, "Swell Height", "Significant height (m) of the independent secondary ocean swell (0 = off).", spectrum.swell_height, 0.0, 6.0, 0.05, func(value : float) -> void: spectrum.swell_height = value, true)
+	_add_bound_param(spectrum_tab, "Swell Direction", "Direction the secondary swell travels toward (degrees, 0 = +Z, 90 = +X).", spectrum.swell_direction, -360.0, 360.0, 1.0, func(value : float) -> void: spectrum.swell_direction = value)
+	_add_bound_param(spectrum_tab, "Swell Period", "Peak period (s) of the secondary swell.", spectrum.swell_period, 3.0, 25.0, 0.1, func(value : float) -> void: spectrum.swell_period = value, true)
+	_add_bound_param(spectrum_tab, "Swell Spread", "Directional spread of the secondary swell (0 = narrow, 1 = isotropic).", spectrum.swell_spread, 0.0, 1.0, 0.01, func(value : float) -> void: spectrum.swell_spread = value)
 
 	for i in water.cascades.size():
 		var params := water.cascades[i]
