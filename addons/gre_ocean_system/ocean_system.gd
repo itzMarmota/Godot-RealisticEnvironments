@@ -178,9 +178,8 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 	set(value):
 		foam_color = value
 		_set_water_shader_parameter(&'foam_color', foam_color)
-## Multiplies the wave foam coverage the cascades produce (their whitecap,
-## foam_generation and foam_lifetime). Raise for more whitecaps; lower for
-## cleaner water.
+## Scales whitecaps, hull wakes, entrained air in 3D spray and deck foam.
+## Set to 0 to inspect the underlying water without foam.
 @export_range(0.0, 4.0, 0.01) var foam_intensity := 1.0 :
 	set(value):
 		foam_intensity = value
@@ -342,6 +341,9 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 ## Strength of 3D overturning bow wave sheets and airborne splashes coupled to hull
 ## wave impacts (1 = physical, 0 = off). Purely visual.
 @export_range(0.0, 4.0, 0.01, "or_greater") var spray_sheet_intensity := 1.0
+## Optical density of windborne mist and fine droplets from breaking 3D sheets.
+## Set to 0 to hide them independently of foam. Requires spray_sheet_intensity > 0.
+@export_range(0.0, 4.0, 0.01) var fine_spray_intensity := 1.0
 
 @export_group('Quality')
 ## Water shader tier. High has every feature; Medium shortens the refraction search,
@@ -525,6 +527,11 @@ func _process(delta : float) -> void:
 	var camera := get_viewport().get_camera_3d()
 	if not Engine.is_editor_hint():
 		_lod_grid.update(camera, global_position, water_level, mesh_base_cell_size, get_path())
+	# A live inspection camera can orbit a paused simulation. Reproject
+	# cached particles without advancing waves, queries or fluid state.
+	if get_tree().paused:
+		_render_fluid_surface(camera)
+		return
 	if _sky_source_polled or _sky_lighting_dirty:
 		_update_sky_lighting_shader_parameters()
 	if _aerial_perspective_enabled:
@@ -546,12 +553,18 @@ func _process(delta : float) -> void:
 		_update_cascade_uniforms()
 	if _deck_water != null:
 		_deck_water.update_visuals(_time, _surface_queries.get_disturbances())
-	if _fluid_3d != null:
-		_fluid_3d.render_surface(camera, Vector2i(get_viewport().get_visible_rect().size), _time, spray_sheet_intensity, _camera_underwater)
+	_render_fluid_surface(camera)
 	_dispatch_surface_queries()
 
 
+func _render_fluid_surface(camera : Camera3D) -> void:
+	if _fluid_3d != null:
+		_fluid_3d.render_surface(camera, Vector2i(get_viewport().get_visible_rect().size), _time, spray_sheet_intensity, fine_spray_intensity, _camera_underwater)
+
+
 func _physics_process(delta : float) -> void:
+	if get_tree().paused:
+		return
 	var camera := get_viewport().get_camera_3d()
 	var disturbances := _surface_queries.get_disturbances()
 	var drift := _get_surface_drift()
@@ -582,7 +595,7 @@ func _physics_process(delta : float) -> void:
 		var wind_xz := GREWindSource.direction_to_vector(get_wind_direction_degrees()) * get_wind_speed()
 		_fluid_3d.step_physics(
 			delta,
-			_time,
+			Vector2(drift.x, drift.z),
 			camera,
 			disturbances,
 			disp_a,
@@ -653,14 +666,12 @@ static func copy_shared_water_parameters(dst : ShaderMaterial, src : ShaderMater
 ## Switches diagnostic debug visualization for the coupled ship-water interaction solvers.
 ## deck_mode: 0 = shaded, 1 = SWE depth + grid, 2 = SWE velocity, 3 = baked hull topography.
 ## fluid_mode: 0 = shaded, 1 = thickness/coverage X-Ray, 2 = world normals, 3 = depth contours,
-## 4 = raw unsmoothed splat ellipsoids.
+## 4 = raw unsmoothed splats, 5 = rear sheet only, 6 = sheet overlap.
 func set_interaction_debug_view(deck_mode : int, fluid_mode : int) -> void:
 	var clamped_deck := clampi(deck_mode, 0, 3)
-	var clamped_fluid := clampi(fluid_mode, 0, 4)
+	var clamped_fluid := clampi(fluid_mode, 0, 6)
 	_set_water_shader_parameter(&'deck_debug_mode', clamped_deck)
 	_set_water_shader_parameter(&'fluid_debug_mode', clamped_fluid)
-	if _fluid_3d != null:
-		_fluid_3d.bypass_smoothing = (clamped_fluid == 4)
 
 
 ## The surface water's mean drift (m/s, world space): downwind at a share of the wind
@@ -784,6 +795,7 @@ func _bind_wave_textures() -> void:
 func _setup_interaction() -> void:
 	if not _is_running() or Engine.is_editor_hint():
 		return
+	_surface_queries.clear_uniform_set_cache()
 	if _deck_water != null:
 		_deck_water.clear_interaction_uniform_set_cache()
 	if _fluid_3d != null:
@@ -803,6 +815,11 @@ func _setup_interaction() -> void:
 		_interaction_map.texture_rd_rid = _interaction.map.rid
 		_interaction_foam_map.texture_rd_rid = _interaction.foam_map.rid
 	_bind_interaction_map()
+	if _interaction == null:
+		# The materials now hold the flat map. Detach the wrappers while
+		# _previous_interaction still owns both underlying RD textures.
+		_interaction_map.texture_rd_rid = RID()
+		_interaction_foam_map.texture_rd_rid = RID()
 
 func _bind_interaction_map() -> void:
 	_set_water_shader_parameter(&'interaction_enabled', _interaction != null)
@@ -845,14 +862,13 @@ func _setup_fluid_3d() -> void:
 	if not _is_running() or Engine.is_editor_hint() or _fluid_3d != null:
 		return
 	var fl := GREOceanFluid3D.new()
-	fl.init_gpu(self, get_water_material())
+	fl.init_gpu(self, get_water_material(), _deck_water)
 	if fl.context.failed:
 		push_error("GREOceanSystem %s: the 3D fluid surface GPU resources failed; bow sheets and waterfalls are disabled." % get_path())
 	else:
 		_fluid_3d = fl
 		for parameter : StringName in _parameter_cache:
 			_fluid_3d.set_shader_parameter(parameter, _parameter_cache[parameter])
-		_fluid_3d.bypass_smoothing = (int(_parameter_cache.get(&'fluid_debug_mode', 0)) == 4)
 		_fluid_3d.set_screen_space_reflections(reflection_mode != ReflectionMode.SKY_ONLY)
 		_fluid_3d.set_render_layers(layers)
 

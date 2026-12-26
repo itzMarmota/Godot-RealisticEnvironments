@@ -58,7 +58,7 @@ void main() {
 		state.x += interaction_hull_depth(hull.pose, hull.shape, p, 1.0) - interaction_hull_depth(hull.previous_pose, hull.previous_shape, p, 1.0);
 	}
 	int impulse_fixed = atomicExchange(feedback[index * 2u + 1u], 0);
-	if (impulse_fixed != 0) {
+	if (impulse_fixed != 0 && cell == interaction_cell(texel, ivec2(previous_origin_x, previous_origin_z), map_size)) {
 		state.y += clamp(float(impulse_fixed) / 1024.0, -4.0, 4.0);
 	}
 

@@ -46,18 +46,18 @@ const SEA_PRESETS := [
 
 const DEBUG_MODES := [
 	{
-		"name": "Pure Water",
+		"name": "Shaded",
 		"ocean": 0,
 		"deck": 0,
 		"fluid": 0,
-		"legend": "Pure water (foam disabled): ocean + deck SWE + 3D fluid refraction/reflection.",
+		"legend": "Set Foam and Fine Spray to 0 to inspect the water sheets alone.",
 	},
 	{
 		"name": "All Sim X-Ray",
 		"ocean": 16,
 		"deck": 1,
 		"fluid": 1,
-		"legend": "Ocean: wave height | Deck: SWE depth+grid | 3D MPM: cyan=sheet, orange/yellow=spray.",
+		"legend": "Ocean: wave height | Deck: SWE depth+grid | 3D MPM: cyan=sheet, orange=spray, white=mist.",
 	},
 	{
 		"name": "Deck Topo",
@@ -92,7 +92,7 @@ const DEBUG_MODES := [
 		"ocean": 0,
 		"deck": 0,
 		"fluid": 2,
-		"legend": "3D Fluid reconstructed world-space surface normals after SSFR bilateral smoothing.",
+		"legend": "World-space normals fitted to the nearest water sheet.",
 	},
 	{
 		"name": "3D Depth",
@@ -115,6 +115,20 @@ const DEBUG_MODES := [
 		"fluid": 0,
 		"legend": "Ocean interactive wave surface slopes (GREOceanInteraction).",
 	},
+	{
+		"name": "3D Rear Sheet",
+		"ocean": 0,
+		"deck": 0,
+		"fluid": 5,
+		"legend": "Rear sheet only. Cyan shows thickness and orange shows spray.",
+	},
+	{
+		"name": "3D Overlap",
+		"ocean": 0,
+		"deck": 0,
+		"fluid": 6,
+		"legend": "Cyan = one layer. Gold = two layers in front of opaque geometry.",
+	},
 ]
 
 @export var initial_wind_speed := 15.0
@@ -135,7 +149,7 @@ var _ship : RigidBody3D
 var _buoyant : GREBuoyantBody
 var _ship_index := 0
 var _camera_preset_index := 0
-var _debug_mode_index := 1 # Start in All Sim X-Ray or Pure Water; set in _ready
+var _debug_mode_index := 0
 var _free_camera := false
 
 var _orbit_yaw := 0.62
@@ -185,13 +199,13 @@ func _ready() -> void:
 
 	# Keep simulation nodes pausable while this controller + UI stay live for frame inspection.
 	sky_system.process_mode = Node.PROCESS_MODE_PAUSABLE
-	water.process_mode = Node.PROCESS_MODE_PAUSABLE
+	# The ocean still projects frozen particles for the orbit camera.
+	water.process_mode = Node.PROCESS_MODE_ALWAYS
 	wind_system.process_mode = Node.PROCESS_MODE_PAUSABLE
 	ship_anchor.process_mode = Node.PROCESS_MODE_PAUSABLE
 
 	wind_system.wind_speed = initial_wind_speed
 	wind_system.wind_direction = initial_wind_direction
-	water.foam_intensity = 0.0
 	water.wind_source_path = water.get_path_to(wind_system)
 	water.sky_source_path = water.get_path_to(sky_system)
 	ocean_debug_panel.setup(water, wind_system, sky_system)
@@ -230,7 +244,7 @@ func _physics_process(delta : float) -> void:
 		return
 	if not _auto_cruise:
 		return
-	# Drive ship smoothly along -Z (head-on into waves from wind_direction=180 deg)
+	# Drive the ship along -Z (head seas at 0 degrees, following seas at 180)
 	# without clamping pitch or roll so slamming and overtopping behave physically.
 	var ship_basis := _ship.global_transform.basis
 	var forward_horiz := Vector3(-ship_basis.z.x, 0.0, -ship_basis.z.z)
@@ -347,8 +361,8 @@ func _spawn_ship(index : int) -> void:
 		_buoyant = _find_buoyant_body(_ship)
 		# Hide floating combat/health UI if present on dev boat template.
 		var hitboxes := _ship.get_node_or_null("Hitboxes")
-		if hitboxes != null and hitboxes is Node3D:
-			(hitboxes as Node3D).visible = false
+		if hitboxes != null and &"debug_ui_enabled" in hitboxes:
+			hitboxes.set(&"debug_ui_enabled", false)
 		_smoothed_focus = _compute_target_focus()
 	_refresh_ship_buttons()
 	_apply_camera_preset(_camera_preset_index)
@@ -603,7 +617,7 @@ func _build_ui() -> void:
 	)
 
 	_cruise_check = CheckBox.new()
-	_cruise_check.text = "Auto Head-Sea Cruise"
+	_cruise_check.text = "Auto Cruise"
 	_cruise_check.button_pressed = _auto_cruise
 	_cruise_check.toggled.connect(func(on : bool) -> void: _auto_cruise = on)
 	root_box.add_child(_cruise_check)
@@ -627,7 +641,15 @@ func _build_ui() -> void:
 	)
 	root_box.add_child(_interaction_check)
 
-	var deck_widgets := _add_slider(root_box, "Deck Water (Step 1)", 0.0, 2.5, 0.05, water.deck_water_intensity, "")
+	var foam_widgets := _add_slider(root_box, "Foam", 0.0, 4.0, 0.05, water.foam_intensity, "")
+	var foam_slider : HSlider = foam_widgets[0]
+	var foam_value : Label = foam_widgets[1]
+	foam_slider.value_changed.connect(func(v : float) -> void:
+		water.foam_intensity = v
+		foam_value.text = "%.2f" % v
+	)
+
+	var deck_widgets := _add_slider(root_box, "Deck Water", 0.0, 2.5, 0.05, water.deck_water_intensity, "")
 	_deck_slider = deck_widgets[0]
 	_deck_value_label = deck_widgets[1]
 	_deck_slider.value_changed.connect(func(v : float) -> void:
@@ -643,7 +665,7 @@ func _build_ui() -> void:
 		_drain_value_label.text = "%.1f s" % v
 	)
 
-	var spray_widgets := _add_slider(root_box, "3D Splash/Sheet (Step 2)", 0.0, 2.5, 0.05, water.spray_sheet_intensity, "")
+	var spray_widgets := _add_slider(root_box, "3D Splash / Sheet", 0.0, 2.5, 0.05, water.spray_sheet_intensity, "")
 	_spray_slider = spray_widgets[0]
 	_spray_value_label = spray_widgets[1]
 	_spray_slider.value_changed.connect(func(v : float) -> void:
@@ -653,9 +675,17 @@ func _build_ui() -> void:
 
 	root_box.add_child(HSeparator.new())
 
-	# Underlying simulation Debug Render selector (2 columns x 5 rows)
+	var fine_widgets := _add_slider(root_box, "Fine Spray", 0.0, 4.0, 0.05, water.fine_spray_intensity, "")
+	var fine_slider : HSlider = fine_widgets[0]
+	var fine_label : Label = fine_widgets[1]
+	fine_slider.value_changed.connect(func(v : float) -> void:
+		water.fine_spray_intensity = v
+		fine_label.text = "%.2f" % v
+	)
+
+	# Underlying simulation Debug Render selector (2 columns x 6 rows)
 	var dbg_header := Label.new()
-	dbg_header.text = "Debug Render (F2 cycle) — Foam Disabled"
+	dbg_header.text = "Debug Render (F2 cycle)"
 	dbg_header.add_theme_font_size_override("font_size", 12)
 	dbg_header.modulate = Color(1.0, 0.88, 0.55)
 	root_box.add_child(dbg_header)
@@ -689,21 +719,25 @@ func _add_slider(parent : VBoxContainer, label_text : String, min_v : float, max
 	parent.add_child(header)
 	var lbl := Label.new()
 	lbl.text = label_text
-	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lbl.custom_minimum_size.x = 118.0
 	lbl.add_theme_font_size_override("font_size", 12)
 	header.add_child(lbl)
 
 	var val_lbl := Label.new()
 	val_lbl.text = ("%.1f %s" % [init_v, unit]) if unit != "" else ("%.2f" % init_v)
 	val_lbl.add_theme_font_size_override("font_size", 12)
-	header.add_child(val_lbl)
+	val_lbl.custom_minimum_size.x = 58.0
+	val_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 
 	var slider := HSlider.new()
 	slider.min_value = min_v
 	slider.max_value = max_v
 	slider.step = step_v
 	slider.value = init_v
-	parent.add_child(slider)
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	header.add_child(slider)
+	header.add_child(val_lbl)
 	return [slider, val_lbl]
 
 

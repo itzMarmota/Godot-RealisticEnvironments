@@ -69,10 +69,19 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
   multi-cascade FFT wave heights and orbital velocities to a GPU-baked 3D solid
   hull SDF (`hull_sdf_3d.glsl`), producing physically displaced bow sheets,
   overturning wakes and multi-scale airborne spray droplets rendered via
-  3D anisotropic ellipsoid splatting (Yu & Turk 2013) and Narrow-Range depth
-  filtering (Truong & Yuksel 2018) with pure-water refraction and optics (foam
-  on deck water and 3D fluid is currently disabled while tuning pure liquid
-  interaction).
+  anisotropic ellipsoid splatting (Yu & Turk 2013). The renderer separates
+  the two nearest sheets along each ray, accumulates thickness and spray
+  separately, and fits a plane to nearby samples at similar depth for the
+  normal. It composites the rear sheet first. Only dense water writes depth
+  so isolated droplets do not cut holes in the mist. Fast, exposed tips shed droplets that
+  follow gravity and wind and leave foam on re-entry. Entrained air travels
+  with the sheets and the deck flow. Open-ocean particles are not seeded
+  above the deck. The deck solver handles pooled water independently.
+- **Fine spray.** Breaking tips also emit windborne mist and small droplets.
+  A GPU ring holds up to 32,768 tracers. Mist expands and follows the wind
+  faster than the heavier droplets. Both are drawn at viewport resolution
+  after the water sheets, with depth testing and no depth writes. They do
+  not affect buoyancy or add a second foam impulse.
 
 The sea lies at `water_level`. The node's own transform is ignored.
 
@@ -97,10 +106,10 @@ The sea lies at `water_level`. The node's own transform is ignored.
 | Waves | `spectrum`: wind (used without a wind source), `fetch_length` (the sea stops growing once fully developed), `water_depth`, `swell`, `spread`, `detail`, `displacement_scale` (1 = physical height, as the demo uses), `choppiness`, `wave_skewness` (downwind crest pitch), optional secondary swell (`swell_height`, `swell_direction`, `swell_period`, `swell_spread`), and how fast the sea follows changes. Save one as a `.tres` to reuse a sea state. `cascades` (at most 8): `tile_length`, plus foam (`whitecap`, `foam_generation`, `foam_lifetime`). Use tile lengths that don't divide each other, the largest at least 1.5 times the peak wavelength (the ocean warns otherwise). Retune `whitecap` after changing `displacement_scale`. |
 | Water | `water_absorption`, `water_scattering`, `water_scattering_anisotropy`: the only source of the water's colour. |
 | Surface | `clear_roughness`, `short_wave_slope_scale` (wind ripples too small to simulate), `normal_scale` (1 = physical slopes). |
-| Foam | `foam_color`, `foam_intensity`, `foam_roughness`, the foam pattern texture and its tile size. |
+| Foam | `foam_color`, `foam_intensity`, `foam_roughness`, the foam pattern texture and its tile size. Set `foam_intensity` to 0 to hide foam on waves, wakes, decks and spray while keeping the water simulation running. |
 | Sky | `sky_source_path`, reflection strength and F0, the sun's highlight; **Manual Sky** values for when there is no sky source. |
 | Reflections | `reflection_mode`: `SKY_ONLY`, `SCREEN_SPACE` or `PLANAR` (default), plus the planar reflection's resolution and clipping. Render layer 20 (`reflection_water_layer`) is reserved for the water. |
-| Interactive Waves | `interaction_map_size` (Off, 256, 512 or 1024 cells) and `interaction_cell_size` (default 0.25 m): together the window around the camera where hulls make waves (512 × 0.25 m = 128 m). The window is centred on the camera (turning the camera changes nothing) and fades out at its edge. `deck_water_intensity` (1 = physical, 0 = off while keeping 3D hull ocean-wave masking) scales purely visual green-water overtopping and deck sloshing on concave ship decks, and `deck_water_lifetime` (default 6 s; 0 = gunwale/scupper outflow only) sets how quickly pooled deck water drains. `spray_sheet_intensity` (1 = physical, 0 = off) scales the local Narrow-Band GPU MLS-MPM 3D fluid simulation around the closest ship. |
+| Interactive Waves | `interaction_map_size` (Off, 256, 512 or 1024 cells) and `interaction_cell_size` (default 0.25 m): together the window around the camera where hulls make waves (512 × 0.25 m = 128 m). The window is centred on the camera (turning the camera changes nothing) and fades out at its edge. `deck_water_intensity` (1 = physical, 0 = off while keeping 3D hull ocean-wave masking) scales purely visual green-water overtopping and deck sloshing on concave ship decks, and `deck_water_lifetime` (default 6 s; 0 = gunwale/scupper outflow only) sets how quickly pooled deck water drains. `spray_sheet_intensity` (1 = physical, 0 = off) scales the local Narrow-Band GPU MLS-MPM 3D fluid simulation around the closest ship. `fine_spray_intensity` (default 1) controls mist and fine droplet opacity independently of foam. Set it to 0 to hide them, or set `spray_sheet_intensity` to 0 to stop the entire 3D simulation. |
 | Quality | `shader_quality` (`LOW`, `MEDIUM`, `HIGH`), `simulation_map_size` (128–1024), `max_wave_phase_step`, `fragment_cascade_limit`, `use_bicubic_normals`, `mesh_base_cell_size`. |
 | Material | `water_material`: the template the ocean copies. The ocean renders with a private duplicate. |
 
@@ -110,7 +119,9 @@ show single shading terms, set its `water_debug_view` uniform (1–18) at
 runtime; 16 and 17 show the interactive waves' height and slopes, 18 their
 foam. Call `set_interaction_debug_view(deck_mode, fluid_mode)` to inspect the
 underlying deck SWE / hull topography (`deck_mode` 0–3) and 3D MLS-MPM splats,
-normals and depth (`fluid_mode` 0–4).
+normals and depth (`fluid_mode` 0–4). Mode 5 isolates the rear sheet. Mode 6
+marks a single layer in cyan and overlap in gold. Mode 1 shows fine droplets
+in orange and mist in white. Modes 2–6 hide these tracers.
 
 ### Water queries
 
@@ -159,3 +170,9 @@ frame.
 - Green-water deck overtopping and sloshing are simulated on up to 4 nearby
   ships; the local Narrow-Band GPU MLS-MPM 3D fluid domain tracks the closest
   active ship with a `GREHullTopography`.
+- Spray and deck water are visual approximations. Spray refracts nearby
+  opaque geometry and blends over the rendered sea. Each sheet uses two
+  thirds of the viewport dimensions, capped at 1600 × 900. Samples within
+  1.32 simulation cells in depth form one layer. More distant layers beyond
+  the first two are omitted. Transmission between sheets uses alpha blending
+  without tracing a second refraction ray.

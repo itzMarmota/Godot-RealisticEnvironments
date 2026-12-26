@@ -87,8 +87,14 @@ void main() {
 		InteractionHull hull = hulls[i];
 		if (hull.foam.x > 0.0 && !interaction_outside_bounds(hull.pose, hull.shape, p, foam_reach)) {
 			float r = interaction_footprint_radius(hull.pose, hull.shape, p);
-			// Densest along the middle, fading out past the waterline.
-			coverage = max(coverage, hull.foam.x * (1.0 - smoothstep(0.4, foam_reach, r)));
+			// A narrow breaking band along the moving shoulders, with a
+			// weaker core. Repeated stamps leave two feathered wake lines.
+			vec2 rel = p - hull.pose.xy;
+			float across = abs(hull.pose.z * rel.y - hull.pose.w * rel.x) / hull.shape.y;
+			float shoulder = smoothstep(0.48, 0.94, across);
+			float crest = smoothstep(0.62, 0.94, r) * (1.0 - smoothstep(1.0, foam_reach, r));
+			float core = 0.60 * (1.0 - smoothstep(0.38, 1.08, r));
+			coverage = max(coverage, hull.foam.x * max(core, crest * mix(0.76, 1.0, shoulder)));
 		}
 	}
 	vec2 slope = vec2(
@@ -99,7 +105,7 @@ void main() {
 
 	uint index = uint(texel.y * map_size + texel.x);
 	int foam_fixed = atomicExchange(feedback[index * 2u], 0);
-	if (foam_fixed > 0) {
+	if (foam_fixed > 0 && interaction_cell(texel, ivec2(previous_origin_x, previous_origin_z), map_size) == cell) {
 		coverage = clamp(coverage + float(foam_fixed) / 1024.0, 0.0, 0.85);
 	}
 	foam[uint(1 - read_half) * count + index] = coverage;

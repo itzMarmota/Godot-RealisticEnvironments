@@ -92,7 +92,11 @@ GREWindSystem --- wind ---> GREOceanSystem <--- sky source --- GRESkySystem --- 
 `gre_floating_boat_template`）只是演示玩法，不属于开源插件。
 `demo/ocean_optics_debug.tscn` 是一个更轻的场景，用来调整水体着色；
 `demo/ship_water_debug.tscn` 是一个最小船水交互调试场景，内置多视角切换、一键船头
-砸水、暂停/慢放及底层模拟 Debug Render 可视化视图。
+砸水、暂停和慢放。在这个场景中按 **B** 让船首扎入水面，按**空格**暂停，按 **F2**
+切换调试视图。将 **Foam** 滑块调到 0，可以对比同一瞬间有无泡沫的效果。
+**Fine Spray** 可单独调整水雾和细飞沫，暂停后仍可调整。试试在平静海况下让小艇以
+8 m/s 航行，从侧面观察飞沫沿船舷飘散。用 **3D Rear Sheet** 单独查看后层水幕，
+或用 **3D Overlap** 区分单层水幕（青色）和双层重叠区域（金色）。
 
 | 输入 | 操作 |
 | --- | --- |

@@ -38,6 +38,13 @@ layout(std430, set = 0, binding = 3) restrict readonly buffer FluidCameraBuffer 
 	vec4 screen_params; // x = width, y = height, z = near_clip, w = focal_px_y
 };
 
+// Three ordered passes. The two depth minima must be final before their
+// respective thickness sums can be computed, regardless of invocation order.
+layout(push_constant) restrict readonly uniform Peel {
+	uint pass_mode;
+	float sheet_gap;
+};
+
 void main() {
 	uint pid = gl_GlobalInvocationID.x;
 	if (pid >= MAX_PARTICLES) {
@@ -76,7 +83,7 @@ void main() {
 	vec2 center_px = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * res;
 
 	float focal_y = screen_params.w;
-	float focal_x = focal_y * (projection[0][0] / max(abs(projection[1][1]), 1e-5));
+	float focal_x = 0.5 * res.x * abs(projection[0][0]);
 	float inv_z = 1.0 / z_lin;
 
 	// Transform 3D tangent axes into view space and project via perspective Jacobian:
@@ -95,8 +102,13 @@ void main() {
 	vec2 s2 = vec2(focal_x * inv_z * (a2_v.x + a2_v.z * p_over_z.x), -focal_y * inv_z * (a2_v.y + a2_v.z * p_over_z.y));
 	vec2 s3 = vec2(focal_x * inv_z * (a3_v.x + a3_v.z * p_over_z.x), -focal_y * inv_z * (a3_v.y + a3_v.z * p_over_z.y));
 
+	// Extend tangential support for connected sheets so neighbouring
+	// ellipsoids overlap, conserving integrated thickness across the footprint.
+	float spread = mix(1.38, 1.0, smoothstep(0.46, 0.93, spray_t));
+	s1 *= spread;
+	s2 *= spread;
 	// 2D screen-space covariance matrix Sigma = s1*s1^T + s2*s2^T + s3*s3^T + eps*I.
-	float min_px = 0.55;
+	float min_px = mix(0.55, 0.82, spray_t);
 	float cov_xx = s1.x * s1.x + s2.x * s2.x + s3.x * s3.x + min_px * min_px;
 	float cov_xy = s1.x * s1.y + s2.x * s2.y + s3.x * s3.y;
 	float cov_yy = s1.y * s1.y + s2.y * s2.y + s3.y * s3.y + min_px * min_px;
@@ -107,12 +119,12 @@ void main() {
 	float disc = sqrt(max(0.25 * (cov_xx - cov_yy) * (cov_xx - cov_yy) + cov_xy * cov_xy, 0.0));
 	float max_eig = 0.5 * trace + disc;
 	float max_r_px = sqrt(max_eig);
-	if (max_r_px < 0.45) {
-		return;
-	}
-	const float CAP_PX = 14.0;
-	if (max_r_px > CAP_PX) {
-		float sc = (CAP_PX * CAP_PX) / max_eig;
+	// Preserve the projected overlap of neighbouring particles in close-ups.
+	float cap_px = clamp(0.075 * focal_y, 30.0, 56.0);
+	float footprint_scale = 1.0;
+	if (max_r_px > cap_px) {
+		float sc = (cap_px * cap_px) / max_eig;
+		footprint_scale = sqrt(sc);
 		cov_xx *= sc;
 		cov_xy *= sc;
 		cov_yy *= sc;
@@ -124,8 +136,8 @@ void main() {
 	float inv_xy = -cov_xy * inv_det;
 	float inv_yy = cov_xx * inv_det;
 
-	float ext_x = min(ceil(sqrt(cov_xx)), CAP_PX);
-	float ext_y = min(ceil(sqrt(cov_yy)), CAP_PX);
+	float ext_x = min(ceil(sqrt(cov_xx)), cap_px);
+	float ext_y = min(ceil(sqrt(cov_yy)), cap_px);
 
 	int sw = int(res.x);
 	int sh = int(res.y);
@@ -137,8 +149,13 @@ void main() {
 		return;
 	}
 
-	float depth_thick_scale = max(normal_r, base_r * 0.45);
-	float optical_thick = base_r * 1.45 * thick_w;
+	// Conditional depth of the projected ellipsoid. A tilted sheet has a
+	// depth gradient across its footprint, not a flat disc at the centre.
+	vec3 axes_z = -vec3(a1_v.z, a2_v.z, a3_v.z);
+	vec2 cross_z = (s1 * axes_z.x + s2 * axes_z.y + s3 * axes_z.z) * footprint_scale;
+	vec2 dz = mat2(inv_xx, inv_xy, inv_xy, inv_yy) * cross_z;
+	float half_depth = sqrt(max(dot(axes_z, axes_z) - dot(cross_z, dz), 0.0));
+	float optical_thick = base_r * 1.45 * thick_w / (spread * spread);
 
 	for (int py = y0; py <= y1; ++py) {
 		for (int px = x0; px <= x1; ++px) {
@@ -149,16 +166,31 @@ void main() {
 			}
 			float profile = sqrt(1.0 - d2);
 			float smooth_w = (1.0 - d2) * (1.0 - d2);
-			float z_front = max(z_lin - depth_thick_scale * profile, near_z);
+			float z_front = max(z_lin + dot(dz, dp) - half_depth * profile, near_z);
 
 			int pidx = py * sw + px;
-			atomicMin(depth_bits[pidx], floatBitsToUint(z_front));
-
-			uint add_t = uint(clamp(optical_thick * smooth_w, 0.0, 1.5) * 1024.0);
-			uint add_s = uint(clamp(optical_thick * smooth_w * spray_t, 0.0, 1.5) * 1024.0);
-			if (add_t > 0u) {
-				atomicAdd(accum_fixed[pidx * 2], add_t);
+			uint add_t = uint(round(clamp(optical_thick * smooth_w, 0.0, 1.5) * 1024.0));
+			// A transparent fringe must not pull a distant sheet up to its depth.
+			if (add_t == 0u) continue;
+			if (pass_mode == 0u) {
+				atomicMin(depth_bits[pidx], floatBitsToUint(z_front));
+				continue;
 			}
+			float front = uintBitsToFloat(depth_bits[pidx]);
+			if (pass_mode == 1u) {
+				if (z_front > front + sheet_gap) {
+					atomicMin(depth_bits[pidx + sw * sh], floatBitsToUint(z_front));
+					continue;
+				}
+			} else {
+				if (z_front <= front + sheet_gap) continue;
+				pidx += sw * sh;
+				float rear = uintBitsToFloat(depth_bits[pidx]);
+				// Deeper, disjoint sheets must not inflate either surface.
+				if (z_front > rear + sheet_gap) continue;
+			}
+			atomicAdd(accum_fixed[pidx * 2], add_t);
+			uint add_s = uint(round(float(add_t) * spray_t));
 			if (add_s > 0u) {
 				atomicAdd(accum_fixed[pidx * 2 + 1], add_s);
 			}

@@ -48,10 +48,8 @@ layout(rgba16f, set = 0, binding = 5) restrict writeonly uniform image2DArray au
 layout(std430, set = 0, binding = 6) restrict buffer FeedbackBuffer {
 	int interaction_feedback[];
 };
-// GREOceanInteraction.state_buffer (input half, then output half of h + i dh/dt).
-layout(std430, set = 0, binding = 7) restrict readonly buffer InteractionStateBuffer {
-	vec2 interaction_state[];
-};
+// Same soft-limited, hull-masked, bilinear height that the ocean draws.
+layout(set = 0, binding = 7) uniform sampler2D interaction_map;
 
 layout(push_constant) restrict readonly uniform PushConstants {
 	float dt;
@@ -107,15 +105,7 @@ float sample_interaction_height(vec2 world_xz) {
 		return 0.0;
 	}
 	float fade = 1.0 - smoothstep(0.8, 1.0, edge);
-	ivec2 cell = ivec2(floor(world_xz / inter_cell_size));
-	ivec2 origin = ivec2(inter_origin_x, inter_origin_z);
-	ivec2 texel = cell & (inter_map_size - 1);
-	if (interaction_cell(texel, origin, inter_map_size) != cell) {
-		return 0.0;
-	}
-	uint count = uint(inter_map_size * inter_map_size);
-	float raw_h = interaction_state[count + uint(texel.y * inter_map_size + texel.x)].x;
-	return 2.0 * tanh(raw_h * 0.5) * fade;
+	return textureLod(interaction_map, world_xz / (2.0 * window_half), 0.0).r * fade;
 }
 
 void deposit_ocean_feedback(vec2 world_xz, float foam_add, float impulse_add) {
@@ -176,7 +166,7 @@ vec4 evaluate_sea_ghost(
 	vec3 wave_disp;
 	vec3 wave_vel;
 	ocean_sample_displacement_and_velocity(rest_xz, wave_disp, wave_vel);
-	float sea_y_world = water_level + wave_disp.y + sample_interaction_height(p_world.xz);
+	float sea_y_world = water_level + wave_disp.y + sample_interaction_height(rest_xz);
 
 	// Hull point kinematics and Wagner/Bernoulli slamming wave run-up along the outer planks.
 	vec3 com_local = vec3(ship.body_angular_local.w, ship.body_linear_vel.w, ship.body_accel_local.w);
@@ -263,7 +253,7 @@ void main() {
 	DeckShip ship = ships[layer];
 
 	// Newly assigned ship slot: start clean and dry on substep 0.
-	if (substep_index == 0u && ship.body_ang_accel_local.w > 0.5) {
+	if (ship.hull_params.w <= 0.0 || (substep_index == 0u && ship.body_ang_accel_local.w > 0.5)) {
 		imageStore(state_out, gid, vec4(0.0));
 		imageStore(aux_out, gid, vec4(0.0));
 		return;
@@ -382,6 +372,8 @@ void main() {
 	h_new = clamp(h_new, 0.0, MAX_DEPTH);
 
 	vec2 hu_new = vec2(0.0);
+	// Drainage removes the same fraction of entrained air as water.
+	float advected_depth = h_new;
 	float foam_conc = 0.0;
 	float drained_h = 0.0;
 
@@ -449,7 +441,7 @@ void main() {
 
 		// Foam advection + hydraulic-jump / obstacle-impact whitewater generation.
 		float foam_mass = s_C.x * s_C.w - eff_dt * ((F_E.w - F_W.w) / dx + (F_S.w - F_N.w) / dz);
-		foam_conc = clamp(foam_mass / max(h_new, 1e-3), 0.0, 0.85);
+		foam_conc = clamp(foam_mass / max(advected_depth, 1e-3), 0.0, 0.85);
 		foam_conc *= exp(-FOAM_DECAY_RATE * eff_dt);
 
 		// Converging bore fronts (div u < 0) and impacts against obstacles (cannons, masts, walls).

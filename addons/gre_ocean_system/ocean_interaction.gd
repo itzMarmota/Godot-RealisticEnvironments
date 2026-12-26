@@ -40,7 +40,7 @@ const MAX_SLOPE := 0.7
 ## to the water (a teleport) starts over instead of making a wave of the jump.
 const MAX_STEP_SHARE := 0.5
 ## Foam (interaction_foam.glsl): its e-folding lifetime (s). A hull holds coverage over
-## its footprint grown by FOAM_REACH, densest along its middle, rising from nothing at
+## its footprint grown by FOAM_REACH, densest at the shoulders, rising from nothing at
 ## HULL_FOAM_START_SPEED (m/s through the water, turning included) to
 ## HULL_FOAM_MAX_COVERAGE at HULL_FOAM_FULL_SPEED (well below full coverage, so the foam
 ## stays lace and the trail breaks up). Crests foam past CREST_FOAM_SLOPE at

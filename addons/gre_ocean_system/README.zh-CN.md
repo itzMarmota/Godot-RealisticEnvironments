@@ -50,9 +50,13 @@
   渲染。围绕离相机最近的活动船体，一套世界对齐滑动窗口的 **GPU 窄带 MLS-MPM 三维流体
   求解器**（`spray_sheet_intensity`，`104×38×104` 网格、128K 循环粒子）将多级联 FFT 波高与轨道速度场同 GPU 烘焙的三维船体 SDF
   （`hull_sdf_3d.glsl`）耦合，自然产生船首挤起水幕、翻卷尾浪与多尺度飞溅水滴，并采用
-  三维各向异性椭球投影（Yu & Turk 2013）与 Narrow-Range 深度滤波（Truong & Yuksel
-  2018）以纯水折射/反射光学渲染（当前甲板水与 3D 流体已暂时关闭泡沫，待纯船-水交互
-  调优完成后再重建泡沫）。
+  三维各向异性椭球投影（Yu & Turk 2013）渲染。每条视线上最近的两层水幕各自累积厚度
+  和含气量，利用相近深度的邻域样本拟合局部平面来重建法线，先绘制后层再绘制前层。
+  只有覆盖率高的水体写入深度，避免零散水滴在雾中留下暗点。高速浪尖会分离出水滴，受重力和风影响，落回海面时留下泡沫。卷入的气泡
+  随水幕和甲板水流移动。海洋粒子不会直接在甲板上方补充，甲板积水由浅水求解器独立处理。
+- **细飞沫和水雾。** 破碎的浪尖还会产生细水滴和水雾。GPU 环形缓冲区最多容纳 32,768
+  个粒子。水雾逐渐扩散，比大水滴更快随风飘移。两者都在水幕之后按视口分辨率绘制，
+  参与深度测试但不写入深度，不影响浮力，也不会在回落时重复产生泡沫。
 
 海面位于 `water_level`。节点自身的变换会被忽略。
 
@@ -76,10 +80,10 @@
 | Waves | `spectrum`：风（没有风源时使用）、`fetch_length`（风区长度；海况充分成长后不再增长）、`water_depth`、`swell`、`spread`、`detail`、`displacement_scale`（1 = 物理浪高，演示场景也用 1）、`choppiness`（水平尖峰度）、`wave_skewness`（顺风波峰前倾）、可选独立涌浪（`swell_height`、`swell_direction`、`swell_period`、`swell_spread`），以及海面跟随变化的快慢。可以把它另存为 `.tres` 来复用一种海况。`cascades`（最多 8 个）：`tile_length`，以及泡沫设置（`whitecap`、`foam_generation`、`foam_lifetime`）。平铺长度之间不要互为整数倍，最大的至少为峰值波长的 1.5 倍（否则海洋会发出警告）。修改 `displacement_scale` 后要重新调整 `whitecap`。 |
 | Water | `water_absorption`、`water_scattering`、`water_scattering_anisotropy`：水的颜色只由它们决定。 |
 | Surface | `clear_roughness`、`short_wave_slope_scale`（小到无法模拟的风生涟漪）、`normal_scale`（1 = 物理斜率）。 |
-| Foam | `foam_color`、`foam_intensity`、`foam_roughness`、泡沫纹理及其平铺尺寸。 |
+| Foam | `foam_color`、`foam_intensity`、`foam_roughness`、泡沫纹理及其平铺尺寸。将 `foam_intensity` 设为 0 可隐藏海浪、尾迹、甲板和飞溅水幕上的泡沫，水体模拟仍会运行。 |
 | Sky | `sky_source_path`、反射强度和 F0、太阳高光；**Manual Sky** 中是没有天空源时使用的值。 |
 | Reflections | `reflection_mode`：`SKY_ONLY`、`SCREEN_SPACE` 或 `PLANAR`（默认），以及平面反射的分辨率和裁剪。渲染层 20（`reflection_water_layer`）留给水面专用。 |
-| Interactive Waves | `interaction_map_size`（Off、256、512 或 1024 个格子）和 `interaction_cell_size`（默认 0.25 米）：两者共同决定相机周围船体能激起波浪的窗口（512 × 0.25 米 = 128 米）。窗口以相机为中心（转动相机不会改变它），并在边缘淡出。`deck_water_intensity`（1 = 物理强度，0 = 关闭甲板上浪但保留三维船腔海面遮罩）控制凹陷船只甲板的纯视觉绿水越浪与晃荡强度，`deck_water_lifetime`（默认 6 秒，0 = 仅舷墙/排水孔流出）控制甲板积水的自然排水生命周期；`spray_sheet_intensity`（1 = 物理强度，0 = 关闭）控制最近船体周围的 GPU 窄带 MLS-MPM 三维流体模拟强度。 |
+| Interactive Waves | `interaction_map_size`（Off、256、512 或 1024 个格子）和 `interaction_cell_size`（默认 0.25 米）：两者共同决定相机周围船体能激起波浪的窗口（512 × 0.25 米 = 128 米）。窗口以相机为中心（转动相机不会改变它），并在边缘淡出。`deck_water_intensity`（1 = 物理强度，0 = 关闭甲板上浪但保留三维船腔海面遮罩）控制凹陷船只甲板的纯视觉绿水越浪与晃荡强度，`deck_water_lifetime`（默认 6 秒，0 = 仅舷墙/排水孔流出）控制甲板积水的自然排水生命周期；`spray_sheet_intensity`（1 = 物理强度，0 = 关闭）控制最近船体周围的 GPU 窄带 MLS-MPM 三维流体模拟强度。`fine_spray_intensity`（默认 1）单独控制水雾和细飞沫的不透明度，不受泡沫强度影响。设为 0 可隐藏它们，将 `spray_sheet_intensity` 设为 0 可停止整个三维流体模拟。 |
 | Quality | `shader_quality`（`LOW`、`MEDIUM`、`HIGH`）、`simulation_map_size`（128–1024）、`max_wave_phase_step`、`fragment_cascade_limit`、`use_bicubic_normals`、`mesh_base_cell_size`。 |
 | Material | `water_material`：海洋复制的材质模板。海洋用一份私有副本渲染。 |
 
@@ -88,7 +92,8 @@
 uniform（1–18），可以单独显示某一项着色；16 和 17 显示交互波浪的高度和斜率，18 显示
 它们的泡沫。调用 `set_interaction_debug_view(deck_mode, fluid_mode)` 可切换甲板浅水
 与烘焙地形视图（`deck_mode` 0–3）以及 3D MLS-MPM 原始椭球、重建法线与深度视图
-（`fluid_mode` 0–4）。
+（`fluid_mode` 0–4）。模式 5 单独显示后层水幕。模式 6 用青色表示单层，金色表示双层重叠。
+模式 1 用橙色显示细水滴，白色显示水雾。模式 2–6 隐藏这些粒子。
 
 ### 水面查询
 
@@ -125,3 +130,6 @@ uniform（1–18），可以单独显示某一项着色；16 和 17 显示交互
 - 只有绘制是弯曲的。查询和反射都把海面当作平面。
 - 甲板绿水越浪与浅水晃荡支持相机附近最多 4 艘船只；局部 GPU 窄带 MLS-MPM 三维流体
   求解域自动跟随距离相机最近且带有 `GREHullTopography` 的活动船只。
+- 飞沫和甲板水是视觉近似。水幕会折射附近的不透明物体，并与已经绘制的海面混合。
+  每层水幕的宽高为视口的三分之二，上限为 1600 × 900。深度差在 1.32 个模拟网格间距内
+  的样本归入同一层，只保留最近两层。两层之间通过透明度混合透射光，未追踪二次折射光线。

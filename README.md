@@ -99,7 +99,13 @@ and a hidden debug panel for most ocean, sky and wind settings. The weapons
 not part of the open-source addons. `demo/ocean_optics_debug.tscn` is a lighter scene for tuning the water's
 shading, and `demo/ship_water_debug.tscn` is a minimal ship-water interaction
 sandbox with preset camera angles, bow-drop triggers, pause/slow-motion and
-underlying simulation debug render views.
+underlying simulation debug render views. In that scene, press **B** to
+plunge the bow, **Space** to pause and **F2** to cycle views. Move **Foam**
+to 0 to compare the same splash with and without foam. **Fine Spray** independently
+adjusts mist and fine droplets, even while paused. Try the rowboat at 8 m/s in
+calm seas and watch the spray drift past the hull from the side. For overlapping
+sheets, use **3D Rear Sheet** to isolate the second surface or **3D Overlap**
+to distinguish single layers (cyan) from overlaps (gold).
 
 | Input | Action |
 | --- | --- |

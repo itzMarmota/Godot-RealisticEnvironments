@@ -246,11 +246,13 @@ func set_surface_drift(drift : Vector3) -> void:
 	_surface_drift = drift
 
 
-## Displacement textures are recreated when the wave generator is rebuilt. Uniform
-## sets that referenced the old textures are freed by the RenderingDevice together
-## with those textures, so only the cache entries need to go.
+## Drop sets before replacing wave or interaction textures. Sets referencing
+## flat fallback textures would otherwise survive repeated off/on cycles.
 func clear_uniform_set_cache() -> void:
 	for slot in _slots:
+		for uniform_set : RID in slot.uniform_sets.values():
+			if uniform_set.is_valid() and _device.uniform_set_is_valid(uniform_set):
+				_device.free_rid(uniform_set)
 		slot.uniform_sets.clear()
 
 

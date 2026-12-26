@@ -17,7 +17,7 @@ uniform float ship_layer = 0.0;
 uniform vec4 ship_grid_bounds = vec4(-1.0, -1.0, 2.0, 2.0); // xy = bounds_min, zw = bounds_size
 uniform vec2 ship_cell_size = vec2(0.06, 0.06);             // dx, dz (m)
 uniform float deck_time = 0.0;
-// 0 = shaded pure water, 1 = SWE depth + grid, 2 = SWE velocity field, 3 = baked hull topography (B/mask/rim)
+// 0 = shaded, 1 = SWE depth + grid, 2 = SWE velocity field, 3 = baked hull topography (B/mask/rim)
 uniform int deck_debug_mode = 0;
 
 // Shared GPU texture arrays across active ships.
@@ -67,7 +67,7 @@ vec3 find_reflected_scene(vec3 origin, vec3 direction, mat4 projection, mat4 inv
 			if (ray_depth - scene <= abs(ray_depth - previous_depth) + REFRACTION_THICKNESS) {
 				vec2 edge = min(uv, 1.0 - uv);
 				float coverage = smoothstep(0.0, SCREEN_REFLECTION_EDGE_FADE, min(edge.x, edge.y));
-				coverage *= smoothstep(0.6, 0.0, direction.z);
+				coverage *= 1.0 - smoothstep(0.0, 0.6, direction.z);
 				return vec3(uv, coverage);
 			}
 			return vec3(0.0);
@@ -255,16 +255,20 @@ void fragment() {
 			(eta_S - eta_N) / max(2.0 * ship_cell_size.y, 0.02)
 		) * water_presence;
 
+		// Crossfade two short advection intervals so changing velocity cannot
+		// stretch the texture in proportion to the entire simulation uptime.
+		vec2 phase = fract(vec2(deck_time * 1.25) + vec2(0.0, 0.5));
+		vec2 flow_uv1 = v_local_xz - flow_vel * (phase.x - 0.5) * 0.8;
+		vec2 flow_uv2 = v_local_xz - flow_vel * (phase.y - 0.5) * 0.8;
+		float blend_flow = abs(2.0 * phase.x - 1.0);
 		if (num_cascades > 0 && water_presence > 0.01) {
 			uint fine_idx = uint(max(num_cascades - 1, 0));
 			float layer_id = spectrum_blend_states[fine_idx].x;
 			float b_w = wave_frame_blends[fine_idx].x;
-			vec2 flow_uv1 = (v_local_xz - flow_vel * (deck_time * 0.35)) * 0.28;
-			vec2 flow_uv2 = (v_local_xz * 1.73 - flow_vel * (deck_time * 0.22) + vec2(0.37, 0.61)) * 0.45;
-			vec2 rip1 = mix(textureLod(normals_a, vec3(flow_uv1, layer_id), 1.0).xy, textureLod(normals_b, vec3(flow_uv1, layer_id), 1.0).xy, b_w);
-			vec2 rip2 = mix(textureLod(normals_a, vec3(flow_uv2, layer_id), 1.0).xy, textureLod(normals_b, vec3(flow_uv2, layer_id), 1.0).xy, b_w);
+			vec2 rip1 = mix(textureLod(normals_a, vec3(flow_uv1 * 0.42, layer_id), 1.0).xy, textureLod(normals_b, vec3(flow_uv1 * 0.42, layer_id), 1.0).xy, b_w);
+			vec2 rip2 = mix(textureLod(normals_a, vec3(flow_uv2 * 0.42, layer_id), 1.0).xy, textureLod(normals_b, vec3(flow_uv2 * 0.42, layer_id), 1.0).xy, b_w);
 			float ripple_amp = smoothstep(0.003, 0.07, h_C) * (0.28 + 0.65 * turbulence) * normal_scale;
-			slope += (rip1 * 0.65 + rip2 * 0.35) * ripple_amp;
+			slope += mix(rip1, rip2, blend_flow) * ripple_amp;
 		}
 
 		vec3 local_normal = normalize(vec3(-slope.x, 1.0, -slope.y));
@@ -287,7 +291,15 @@ void fragment() {
 			water_presence
 		);
 		float sky_fresnel = rough_fresnel(no_v, surf_roughness, sky_reflection_f0);
-		v_foam_factor = 0.0;
+		// st_C.a is the advected SWE foam concentration. A damp film does not foam.
+		float air = saturate(st_C.a * foam_intensity) * smoothstep(0.003, 0.04, h_C);
+		float tile = max(foam_detail_tile_size * 0.72, 0.01);
+		float meters_per_pixel = 2.0 * max(-VERTEX.z, 0.01) / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
+		float lod = log2(max(meters_per_pixel * float(textureSize(foam_detail, 0).x) / tile, 1.0));
+		float lace = mix(textureLod(foam_detail, flow_uv1 / tile, lod).r,
+			textureLod(foam_detail, flow_uv2 / tile, lod).r, blend_flow);
+		v_foam_factor = mix(air, smoothstep(0.9 - air, 1.1 - air, lace),
+			0.7 * (1.0 - smoothstep(1.5, 5.5, lod))) * smoothstep(0.0, 0.18, air);
 
 		vec3 behind = textureLod(scene_color, SCREEN_UV, 0.0).rgb;
 		vec3 transmitted_radiance = behind;
@@ -317,7 +329,7 @@ void fragment() {
 				vec3 hit_world = (INV_VIEW_MATRIX * vec4(hit.xyz, 1.0)).xyz;
 				vec3 raw_n = (INV_VIEW_MATRIX * vec4(textureLod(scene_normal_roughness, refr_uv, 0.0).xyz * 2.0 - 1.0, 0.0)).xyz;
 				vec3 hit_normal = safe_normalize_vec3(raw_n, ship_basis[1]);
-				float meters_per_px = 2.0 * max(-hit.z, 0.01) / (PROJECTION_MATRIX[1][1] * VIEWPORT_SIZE.y);
+				float meters_per_px = 2.0 * max(-hit.z, 0.01) / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
 				float caustics = underwater_caustic_factor(hit_world, hit_normal, vert_depth, normalize(sky_sun_direction), sky_sun_visibility, meters_per_px);
 				float deck_focus = clamp(1.0 + ((eta_E + eta_W - 2.0 * eta_C) + (eta_S + eta_N - 2.0 * eta_C)) * (-12.0) * min(vert_depth, 0.45), 0.72, 1.60);
 				refr_color *= mix(1.0, clamp(caustics, 0.5, 2.2) * deck_focus, smoothstep(0.008, 0.06, vert_depth));
@@ -345,13 +357,13 @@ void fragment() {
 		}
 		float refl_weight = saturate(sky_reflection_strength * sky_fresnel * mix(saturate(wetness), 1.0, water_presence));
 
-		ALBEDO = body_albedo;
+		ALBEDO = mix(body_albedo, foam_color.rgb, v_foam_factor);
 		METALLIC = 0.0;
-		ROUGHNESS = surf_roughness;
+		ROUGHNESS = mix(surf_roughness, foam_roughness, v_foam_factor);
 		SPECULAR = 0.0;
-		EMISSION = (final_transmitted + refl_color * refl_weight) / max(scene_exposure, 1e-5);
+		EMISSION = (final_transmitted + refl_color * refl_weight) * (1.0 - v_foam_factor) / max(scene_exposure, 1e-5);
 		FOG = aerial_perspective_enabled ? aerial_perspective_fog(v_world_pos) : vec4(0.0);
-		v_specular_scale = sun_specular_strength * mix(saturate(wetness) * 0.75, 1.0, water_presence);
+		v_specular_scale = sun_specular_strength * (1.0 - v_foam_factor) * mix(saturate(wetness) * 0.75, 1.0, water_presence);
 	}
 }
 

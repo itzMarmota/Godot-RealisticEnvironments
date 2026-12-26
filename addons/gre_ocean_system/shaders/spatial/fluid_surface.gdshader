@@ -1,24 +1,26 @@
 // Screen-Space Fluid Rendering (SSFR) 3D free-surface liquid shader for the local
-// Narrow-Band GPU MLS-MPM hull-water solver (GREOceanFluid3D). Shares ocean optics via
-// ocean_surface_optics.gdshaderinc, reconstructs silhouette-safe 3D normals from the
-// premultiplied Narrow-Range filtered surface buffer, writes hardware DEPTH, and shades
-// pure refractive seawater sheets and airborne droplets.
+// Narrow-Band GPU MLS-MPM hull-water solver. One draw per depth layer,
+// back to front, tested against the hull, deck and already rendered ocean.
 shader_type spatial;
-render_mode cull_disabled, depth_draw_always;
+// Test each optical layer at its reconstructed depth. fluid_depth.gdshader
+// commits only solid coverage after both transparent passes.
+render_mode cull_disabled, depth_draw_never;
 
 #define FOAM_WRAP 0.65
 #define FOAM_TRANSMISSION 0.72
 #define FOAM_TRANSMISSION_POWER 3.5
 
-// Smoothed premultiplied SSFR surface texture: (z * cov, thickness, spray * cov, cov).
-uniform sampler2D fluid_surface_map : filter_linear, repeat_disable;
+// Columns = front / rear. Rows = premultiplied surface / fitted gradients.
+uniform sampler2D fluid_surface_map : filter_nearest, repeat_disable;
+uniform bool rear_sheet = false;
+uniform float sheet_gap;
 uniform float fluid_time = 0.0;
-// 0 = shaded pure water, 1 = X-Ray sheet/spray, 2 = world normals, 3 = linear depth contours, 4 = raw unsmoothed splat
+// 1 X-ray, 2 normals, 3 depth, 4 raw splats, 5 rear only, 6 overlap.
 uniform int fluid_debug_mode = 0;
 
 varying float v_foam_factor;
 varying float v_specular_scale;
-varying float v_sheet_coverage;
+varying vec3 v_view;
 varying float v_sheet_backlit;
 
 #include "res://addons/gre_ocean_system/shaders/spatial/ocean_surface_optics.gdshaderinc"
@@ -30,12 +32,57 @@ vec3 view_pos_at_depth(vec2 uv, float z_lin, mat4 inv_proj) {
 	return near_view * (z_lin / max(-near_view.z, 1e-5));
 }
 
-vec4 unpack_fluid_surface(vec4 raw) {
-	if (raw.a < 0.008) {
-		return vec4(0.0);
+// Depth-aware bilinear upsampling. The rear sheet at one texel can be the
+// front sheet next door. Regroup the four rays before interpolating, so an
+// occluding droplet never produces a fictitious surface halfway to the hull.
+float surface_depth(vec4 s) {
+	return s.w > 0.0005 ? s.x / s.w : 1e6;
+}
+
+vec4 resolve_sheet(vec2 uv, out vec4 gradient, out vec2 behind) {
+	ivec2 size = textureSize(fluid_surface_map, 0) / 2;
+	vec2 pixel = uv * vec2(size) - 0.5;
+	ivec2 base = ivec2(floor(pixel));
+	vec2 f = fract(pixel);
+	vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+	ivec2 coords[4];
+	vec4 front[4];
+	vec4 back[4];
+	float z0 = 1e6;
+	behind = vec2(0.0);
+	gradient = vec4(0.0);
+	for (int i = 0; i < 4; ++i) {
+		coords[i] = clamp(base + ivec2(i % 2, i / 2), ivec2(0), size - 1);
+		front[i] = texelFetch(fluid_surface_map, coords[i], 0);
+		z0 = min(z0, surface_depth(front[i]));
 	}
-	float inv_a = 1.0 / raw.a;
-	return vec4(raw.r * inv_a, raw.g, clamp(raw.b * inv_a, 0.0, 1.0), raw.a);
+	if (z0 > 1e5) return vec4(0.0);
+	float split = z0 + sheet_gap * 0.55;
+	float z1 = 1e6;
+	for (int i = 0; i < 4; ++i) {
+		back[i] = texelFetch(fluid_surface_map, coords[i] + ivec2(size.x, 0), 0);
+		float z = surface_depth(front[i]);
+		z1 = min(z1, z > split ? z : surface_depth(back[i]));
+	}
+	if (rear_sheet && z1 > 1e5) return vec4(0.0);
+
+	vec4 sum = vec4(0.0);
+	for (int i = 0; i < 4; ++i) {
+		bool near_hit = surface_depth(front[i]) <= split;
+		vec4 far_tap = near_hit ? back[i] : front[i];
+		bool far_hit = z1 < 1e5 && abs(surface_depth(far_tap) - z1) < sheet_gap * 0.55;
+		if (far_hit) behind += far_tap.xw * weights[i];
+		if (rear_sheet ? far_hit : near_hit) {
+			vec4 tap = rear_sheet ? far_tap : front[i];
+			ivec2 at = coords[i] + ivec2(rear_sheet && near_hit ? size.x : 0, size.y);
+			gradient += texelFetch(fluid_surface_map, at, 0) * (tap.w * weights[i]);
+			sum += tap * weights[i];
+		}
+	}
+	if (behind.y > 0.0) behind.x /= behind.y;
+	if (sum.w < 0.001) return vec4(0.0);
+	gradient /= sum.w;
+	return vec4(sum.x / sum.w, sum.y, sum.z / sum.w, sum.w);
 }
 
 void vertex() {
@@ -43,13 +90,17 @@ void vertex() {
 }
 
 void fragment() {
-	vec4 surf = unpack_fluid_surface(textureLod(fluid_surface_map, SCREEN_UV, 0.0));
+	if (fluid_debug_mode == 5 && !rear_sheet) discard;
+	if (fluid_debug_mode != 0 && fluid_debug_mode != 5 && rear_sheet) discard;
+	vec4 gradient;
+	vec2 behind;
+	vec4 surf = resolve_sheet(SCREEN_UV, gradient, behind);
 	float z_fluid = surf.r;
 	float thickness = surf.g;
 	float spray_factor = surf.b;
 	float coverage = surf.a;
 
-	if (coverage < 0.04 || z_fluid <= 0.12 || thickness < 0.004) {
+	if (coverage < 0.012 || z_fluid <= 0.12 || thickness < 0.00015) {
 		discard;
 	}
 
@@ -62,35 +113,19 @@ void fragment() {
 	vec4 clip_pos = PROJECTION_MATRIX * vec4(p_view, 1.0);
 	DEPTH = clamp(clip_pos.z / clip_pos.w, 0.0, 1.0);
 
-	// Reconstruct silhouette-safe 3D liquid normals using one-sided differences across the
-	// premultiplied half-resolution depth buffer.
-	vec2 texel = 1.0 / vec2(textureSize(fluid_surface_map, 0));
-	vec4 sL = unpack_fluid_surface(textureLod(fluid_surface_map, SCREEN_UV - vec2(texel.x, 0.0), 0.0));
-	vec4 sR = unpack_fluid_surface(textureLod(fluid_surface_map, SCREEN_UV + vec2(texel.x, 0.0), 0.0));
-	vec4 sU = unpack_fluid_surface(textureLod(fluid_surface_map, SCREEN_UV - vec2(0.0, texel.y), 0.0));
-	vec4 sD = unpack_fluid_surface(textureLod(fluid_surface_map, SCREEN_UV + vec2(0.0, texel.y), 0.0));
-
-	vec3 pL = (sL.a > 0.03 && sL.r > 0.1) ? view_pos_at_depth(SCREEN_UV - vec2(texel.x, 0.0), sL.r, INV_PROJECTION_MATRIX) : p_view;
-	vec3 pR = (sR.a > 0.03 && sR.r > 0.1) ? view_pos_at_depth(SCREEN_UV + vec2(texel.x, 0.0), sR.r, INV_PROJECTION_MATRIX) : p_view;
-	vec3 pU = (sU.a > 0.03 && sU.r > 0.1) ? view_pos_at_depth(SCREEN_UV - vec2(0.0, texel.y), sU.r, INV_PROJECTION_MATRIX) : p_view;
-	vec3 pD = (sD.a > 0.03 && sD.r > 0.1) ? view_pos_at_depth(SCREEN_UV + vec2(0.0, texel.y), sD.r, INV_PROJECTION_MATRIX) : p_view;
-
-	vec3 ddx_L = p_view - pL;
-	vec3 ddx_R = pR - p_view;
-	vec3 ddx = (sL.a <= 0.03) ? ddx_R : ((sR.a <= 0.03) ? ddx_L : (abs(ddx_L.z) < abs(ddx_R.z) ? ddx_L : ddx_R));
-
-	vec3 ddy_U = p_view - pU;
-	vec3 ddy_D = pD - p_view;
-	vec3 ddy = (sU.a <= 0.03) ? ddy_D : ((sD.a <= 0.03) ? ddy_U : (abs(ddy_U.z) < abs(ddy_D.z) ? ddy_U : ddy_D));
-
-	vec3 n_view = safe_normalize_vec3(cross(ddx, -ddy), vec3(0.0, 0.0, 1.0));
-	if (n_view.z < 0.0) {
-		n_view = -n_view;
-	}
-	vec2 rim_grad = vec2(sL.a - sR.a, sD.a - sU.a);
-	if (dot(rim_grad, rim_grad) > 1e-4) {
-		n_view = normalize(n_view + vec3(rim_grad * 0.55, 0.0));
-	}
+	// Differentiate the perspective ray times the fitted linear depth.
+	// Reconstruct in view space at full resolution without differencing
+	// unrelated depths on opposite sides of an occlusion.
+	vec2 dims = vec2(textureSize(fluid_surface_map, 0)) * 0.5;
+	vec2 pixel_span = 2.0 * z_fluid / (dims * abs(vec2(PROJECTION_MATRIX[0][0], PROJECTION_MATRIX[1][1])));
+	vec3 ray = p_view / z_fluid;
+	vec3 tangent_x = vec3(pixel_span.x, 0.0, 0.0) + ray * gradient.x;
+	vec3 tangent_y = vec3(0.0, -pixel_span.y, 0.0) + ray * gradient.y;
+	vec3 n_view = normalize(cross(tangent_y, tangent_x));
+	vec2 rim = vec2(-gradient.z, gradient.w);
+	n_view = normalize(n_view + vec3(rim * 0.32, 0.0));
+	float rear_coverage = behind.y;
+	if (z_scene > 0.0) rear_coverage *= smoothstep(0.0, 0.12, z_scene - behind.x + 0.01);
 
 	vec3 world_pos = (INV_VIEW_MATRIX * vec4(p_view, 1.0)).xyz;
 	vec3 world_normal = normalize((INV_VIEW_MATRIX * vec4(n_view, 0.0)).xyz);
@@ -112,16 +147,19 @@ void fragment() {
 		n_view = -n_view;
 	}
 	NORMAL = n_view;
+	v_view = normalize(-p_view);
 
 	if (fluid_debug_mode > 0) {
 		vec3 dbg_col = vec3(0.0);
-		if (fluid_debug_mode == 1) {
+		if (fluid_debug_mode == 1 || fluid_debug_mode == 5) {
 			float tn = saturate(thickness / 0.65);
 			vec3 sheet_col = mix(vec3(0.08, 0.35, 0.95), vec3(0.10, 0.92, 0.98), tn);
 			vec3 spray_col = mix(vec3(1.0, 0.42, 0.08), vec3(1.0, 0.96, 0.60), tn);
 			dbg_col = mix(sheet_col, spray_col, saturate(spray_factor));
-			float edge_rim = smoothstep(0.38, 0.06, coverage);
+			float edge_rim = 1.0 - smoothstep(0.06, 0.38, coverage);
 			dbg_col = mix(dbg_col, vec3(1.0, 0.25, 0.90), edge_rim * 0.55);
+		} else if (fluid_debug_mode == 6) {
+			dbg_col = mix(vec3(0.04, 0.78, 0.94), vec3(1.0, 0.48, 0.04), smoothstep(0.04, 0.42, rear_coverage));
 		} else if (fluid_debug_mode == 2) {
 			dbg_col = world_normal * 0.5 + 0.5;
 		} else if (fluid_debug_mode == 3) {
@@ -143,20 +181,49 @@ void fragment() {
 		EMISSION = dbg_col / max(scene_exposure, 1e-5);
 		FOG = vec4(0.0);
 		v_foam_factor = 0.0;
-		v_sheet_coverage = 1.0;
+		ALPHA = 1.0;
 		v_sheet_backlit = 0.0;
 		v_specular_scale = 0.0;
 	} else {
 		float no_v = saturate(dot(world_normal, view_dir_world));
-		float sheet_roughness = clamp(clear_roughness + 0.04, 0.04, 0.24);
+		// Resolve the bubbly edge at the pixel footprint. Dense cores stay
+		// translucent while thinner, fragmented tips scatter more light.
+		float meters_per_px = 2.0 * z_fluid / max(abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y, 1.0);
+		float tile = max(foam_detail_tile_size, 0.01);
+		float lod = log2(max(meters_per_px * float(textureSize(foam_detail, 0).x) / tile, 1.0));
+		// Project on all three planes. A single oblique projection collapses
+		// vertical sheets into long parallel stripes at some bow angles.
+		vec3 weights = world_normal * world_normal;
+		weights *= weights;
+		weights /= max(dot(weights, vec3(1.0)), 1e-5);
+		vec3 uvw = world_pos / tile;
+		vec3 pattern = vec3(textureLod(foam_detail, uvw.yz, lod).r,
+			textureLod(foam_detail, uvw.xz, lod).r,
+			textureLod(foam_detail, uvw.xy, lod).r);
+		float lace = dot(pattern, weights);
+		float aeration = (0.94 * spray_factor + 0.04) * mix(0.58, 1.0, smoothstep(0.0, 0.11, thickness));
+		float air = saturate(foam_intensity * aeration);
+		float bubbles = smoothstep(0.91 - air, 1.09 - air, lace);
+		float foam = mix(air, bubbles, 0.68 * (1.0 - smoothstep(1.5, 5.5, lod))) * smoothstep(0.0, 0.12, air);
+		float sheet_roughness = mix(clamp(clear_roughness + 0.09, 0.09, 0.28), foam_roughness, foam);
 		float sky_fresnel = rough_fresnel(no_v, sheet_roughness, sky_reflection_f0);
 
 		float contact_fade = z_scene > 0.0 ? smoothstep(0.0, 0.12, z_scene - z_fluid + 0.01) : 1.0;
 		float edge_solid = smoothstep(0.14, 0.68, coverage);
-		float sheet_presence = saturate(smoothstep(0.08, 0.58, coverage) * contact_fade);
-		sky_fresnel *= edge_solid;
+		// Entrained air tears the thin rim into a lace pattern. Keep thick
+		// continuous water and isolated ballistic droplets unaffected.
+		float edge_noise = textureLod(foam_detail, (uvw.xz + uvw.y * vec2(0.38, -0.72)) * 2.7, lod + 1.4).r;
+		float breakup = 4.0 * coverage * (1.0 - coverage) * air;
+		float edge_cov = saturate(coverage + (edge_noise - 0.5) * breakup * 0.60);
+		float sheet_presence = smoothstep(0.0, 1.0, edge_cov) * contact_fade;
+		// Thin isolated droplets share a pixel with air.
+		// Keep their rims translucent beside the full-resolution fine spray.
+		float isolated = smoothstep(0.64, 0.98, spray_factor) * (1.0 - smoothstep(0.008, 0.045, thickness));
+		sheet_presence *= 1.0 - 0.62 * isolated;
+		if (sheet_presence < 0.01) discard;
 
-		vec3 behind_straight = textureLod(scene_color, SCREEN_UV, 0.0).rgb;
+		// The screen copy precedes the transparent ocean. Refract only nearby
+		// opaque hits. Over open water transmit the already drawn framebuffer.
 		vec3 refr_world = refract(-view_dir_world, world_normal, 1.0 / WATER_IOR);
 		vec3 refr_view = (VIEW_MATRIX * vec4(refr_world, 0.0)).xyz;
 		vec2 refr_uv = screen_project(p_view + refr_view * (clamp(thickness * 0.75, 0.02, 0.55) * edge_solid), PROJECTION_MATRIX);
@@ -165,36 +232,37 @@ void fragment() {
 		refr_uv = SCREEN_UV + sign(offset) * min(abs(offset), 0.45 * room);
 
 		float refr_scene_z = scene_view_depth(refr_uv, INV_PROJECTION_MATRIX);
-		if (refr_scene_z > 0.0 && refr_scene_z < z_fluid - 0.02) {
-			refr_uv = SCREEN_UV;
-		}
+		float hit = step(z_fluid, refr_scene_z) * (1.0 - smoothstep(0.4, 2.0, refr_scene_z - z_fluid));
+		// The opaque screen copy predates both water layers. Where the
+		// rear sheet is present, transmit its already blended radiance.
+		if (!rear_sheet) hit *= 1.0 - smoothstep(0.0, 1.0, rear_coverage);
 		vec3 refr_color = textureLod(scene_color, refr_uv, 0.0).rgb;
 
 		float eff_thick = clamp(thickness * 1.15, 0.005, 1.8);
 		vec3 clear_beam = water_absorption + water_scattering + WATER_MOLECULAR_SCATTERING;
 		vec3 water_tr = exp(-clear_beam * eff_thick);
 		vec3 water_col = water_body_albedo() * (1.0 - sky_fresnel) / max(1.0 - sky_reflection_f0, 0.1);
-		vec3 body_albedo = water_col * (vec3(1.0) - water_tr) * sheet_presence;
-
-		vec3 liquid_transmitted = refr_color * water_tr * (1.0 - sky_fresnel);
+		vec3 body_albedo = water_col * (vec3(1.0) - water_tr);
 		vec3 refl_dir = reflect(-view_dir_world, world_normal);
 		vec3 refl_color = sample_water_sky(refl_dir, sheet_roughness);
 		float refl_weight = saturate(sky_reflection_strength * sky_fresnel);
-		vec3 liquid_emission = liquid_transmitted + refl_color * refl_weight;
-
-		vec3 final_emission = mix(behind_straight, liquid_emission, sheet_presence);
-
-		ALBEDO = body_albedo;
+		vec3 transmitted = refr_color * water_tr * (1.0 - sky_fresnel) * hit;
+		// Source-over blending has scalar transmittance. Divide the reflected,
+		// scattered and refracted contributions by opacity exactly once.
+		float through = (1.0 - foam) * (1.0 - sky_fresnel) * (1.0 - hit);
+		float opacity = max(1.0 - through * dot(water_tr, vec3(0.333333)), 0.04);
+		float clear_weight = (1.0 - foam) / opacity;
+		ALPHA = sheet_presence * opacity;
+		ALBEDO = mix(body_albedo, foam_color.rgb, foam) / opacity;
 		METALLIC = 0.0;
 		ROUGHNESS = sheet_roughness;
 		SPECULAR = 0.0;
-		EMISSION = final_emission / max(scene_exposure, 1e-5);
-		FOG = aerial_perspective_enabled ? (aerial_perspective_fog(world_pos) * vec4(1.0, 1.0, 1.0, sheet_presence)) : vec4(0.0);
+		EMISSION = (transmitted + refl_color * refl_weight) * clear_weight / max(scene_exposure, 1e-5);
+		FOG = aerial_perspective_enabled ? aerial_perspective_fog(world_pos) : vec4(0.0);
 
-		v_foam_factor = 0.0;
-		v_sheet_coverage = sheet_presence;
-		v_sheet_backlit = saturate(exp(-eff_thick * 0.9)) * sheet_presence;
-		v_specular_scale = sun_specular_strength * sheet_presence;
+		v_foam_factor = foam;
+		v_sheet_backlit = exp(-eff_thick * 0.9) * (1.0 - foam);
+		v_specular_scale = sun_specular_strength * clear_weight;
 	}
 }
 
@@ -203,11 +271,11 @@ void light() {
 	vec3 up = (VIEW_MATRIX * vec4(0.0, 1.0, 0.0, 0.0)).xyz;
 	float light_height = max(dot(up, LIGHT), 0.0);
 	float body_light = light_height * (1.0 - fresnel_dielectric(light_height, 1.0 / WATER_IOR)) / max(1.0 - sky_reflection_f0, 0.1);
-	float back_scatter = FOAM_TRANSMISSION * pow(max(dot(-VIEW, LIGHT), 0.0), FOAM_TRANSMISSION_POWER);
+	float back_scatter = FOAM_TRANSMISSION * pow(max(dot(-v_view, LIGHT), 0.0), FOAM_TRANSMISSION_POWER);
 	float foam_light = max(no_l + FOAM_WRAP, 0.0) / (1.0 + FOAM_WRAP) + back_scatter;
 	vec3 lit = LIGHT_COLOR * ATTENUATION;
 	DIFFUSE_LIGHT += lit * (mix(body_light, foam_light, v_foam_factor) + back_scatter * v_sheet_backlit * 0.35) / PI;
 	if (no_l > 0.0 && v_specular_scale > 0.0) {
-		SPECULAR_LIGHT += lit * (no_l / PI) * water_specular_brdf(NORMAL, VIEW, LIGHT, ROUGHNESS) * v_specular_scale;
+		SPECULAR_LIGHT += lit * (no_l / PI) * water_specular_brdf(NORMAL, v_view, LIGHT, ROUGHNESS) * v_specular_scale;
 	}
 }

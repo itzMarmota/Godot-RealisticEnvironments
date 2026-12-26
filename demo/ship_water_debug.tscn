@@ -31,7 +31,6 @@ wind_direction = 180.0
 
 [node name="Water" parent="." instance=ExtResource("3_water")]
 gi_mode = 0
-foam_intensity = 0.0
 wind_source_path = NodePath("../WindSystem")
 sky_source_path = NodePath("../SkySystem")
 

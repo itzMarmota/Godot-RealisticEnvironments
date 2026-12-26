@@ -36,7 +36,7 @@ var _swe_pipeline := RID()
 var _ship_buffer : GRERenderingContext.Descriptor
 var _cascade_buffer : GRERenderingContext.Descriptor
 var _dummy_feedback : GRERenderingContext.Descriptor
-var _dummy_inter_state : GRERenderingContext.Descriptor
+var _dummy_inter_map := RID()
 var _dummy_disp_array := RID()
 var _displacement_sampler := RID()
 
@@ -49,10 +49,9 @@ var _read_parity := 0
 var _swe_set0_cache := {}
 var _ocean_set1_cache := {}
 
-## Slot state per layer 0..MAX_SHIPS-1: {owner_id, topography_id, last_frame, has_deck,
+## Slot state per layer 0..MAX_SHIPS-1: {owner_id, topography_id, has_deck,
 ## prev_lin_vel, prev_ang_local, has_kinematics}.
 var _slots : Array[Dictionary] = []
-var _frame_counter := 0
 
 ## Active hull mask uniforms pushed to water.gdshaderinc each tick.
 var active_mask_count := 0
@@ -80,7 +79,9 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 	_ship_buffer = context.create_storage_buffer(MAX_SHIPS * FLOATS_PER_SHIP * 4)
 	_cascade_buffer = context.create_storage_buffer(CASCADE_BUFFER_BYTES)
 	_dummy_feedback = context.create_storage_buffer(16)
-	_dummy_inter_state = context.create_storage_buffer(16)
+	_dummy_inter_map = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_2D, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT,
+		Vector3i(1, 1, 1), RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT)
 	if context.failed:
 		return
 
@@ -125,7 +126,6 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 		_slots.push_back({
 			&'owner_id': 0,
 			&'topography_id': 0,
-			&'last_frame': -1,
 			&'has_deck': false,
 			&'prev_lin_vel': Vector3.ZERO,
 			&'prev_ang_local': Vector3.ZERO,
@@ -257,6 +257,14 @@ func update_visuals(time_sec : float, disturbances : Dictionary) -> void:
 		mat.set_shader_parameter(&'deck_time', time_sec)
 
 
+## The primary hull's layer in topography_texture, or -1 outside the mask window.
+func get_hull_layer(topo_id : int) -> int:
+	for i in active_mask_count:
+		if _slots[i][&'owner_id'] != 0 and _slots[i][&'topography_id'] == topo_id:
+			return i
+	return -1
+
+
 ## Steps the SWE simulation for this physics tick and updates 3D hull mask arrays for
 ## water.gdshaderinc.
 func step(
@@ -273,8 +281,8 @@ func step(
 	intensity_scale : float,
 	drain_lifetime : float
 ) -> void:
-	assert(context != null and not context.failed, "GREOceanDeckWater.step() requires initialized GPU resources.")
-	_frame_counter += 1
+	if context == null or context.failed:
+		return
 	var rd := context.device
 	var cam_pos := camera.global_position if camera != null else Vector3.ZERO
 	var gravity_vec : Vector3 = (
@@ -315,18 +323,12 @@ func step(
 	for ci in candidates.size():
 		if assigned_slot_for_candidate[ci] >= 0:
 			continue
-		var best_slot := -1
-		var oldest_frame := _frame_counter + 1
+		# Dispatch covers every layer through the highest occupied one.
 		for si in MAX_SHIPS:
-			if slot_used[si] != 0:
-				continue
-			var lf : int = _slots[si][&'last_frame']
-			if lf < oldest_frame:
-				oldest_frame = lf
-				best_slot = si
-		if best_slot >= 0:
-			assigned_slot_for_candidate[ci] = best_slot
-			slot_used[best_slot] = 1
+			if slot_used[si] == 0:
+				assigned_slot_for_candidate[ci] = si
+				slot_used[si] = 1
+				break
 
 	# Clear unused slots.
 	for si in MAX_SHIPS:
@@ -359,13 +361,17 @@ func step(
 		var topo := d.topography
 		var slot := _slots[si]
 
-		var newly_assigned := (int(slot[&'owner_id']) != owner_id) or (int(slot[&'topography_id']) != topo.topography_id)
+		var newly_assigned := not bool(slot[&'has_deck']) or (int(slot[&'owner_id']) != owner_id) or (int(slot[&'topography_id']) != topo.topography_id)
 		if int(slot[&'topography_id']) != topo.topography_id:
-			rd.texture_update(_topo_rid, si, topo.texels.to_byte_array())
+			if rd.texture_update(_topo_rid, si, topo.texels.to_byte_array()) != OK:
+				push_error("GREOceanDeckWater: hull topography upload failed for owner %d. Skipping its mask and deck water." % owner_id)
+				slot[&'owner_id'] = 0
+				slot[&'has_deck'] = false
+				slot[&'has_kinematics'] = false
+				continue
 			slot[&'topography_id'] = topo.topography_id
 
 		slot[&'owner_id'] = owner_id
-		slot[&'last_frame'] = _frame_counter
 		slot[&'has_deck'] = topo.has_deck and d.deck_water_strength > 0.0 and intensity_scale > 0.0
 		slot[&'bounds_min'] = topo.bounds_min
 		slot[&'bounds_size'] = topo.bounds_size
@@ -439,8 +445,8 @@ func step(
 
 	var set1 := _get_ocean_set1(disp_a_rid, disp_b_rid)
 	var feedback_rid := interaction.feedback_buffer.rid if interaction != null and interaction.feedback_buffer != null else _dummy_feedback.rid
-	var inter_state_rid := interaction.state_buffer.rid if interaction != null and interaction.state_buffer != null else _dummy_inter_state.rid
-	var inter_origin := interaction._origin if interaction != null and interaction._has_origin else Vector2i.ZERO
+	var inter_map := interaction.map.rid if interaction != null else _dummy_inter_map
+	var inter_origin := interaction.get_origin() if interaction != null else Vector2i.ZERO
 	var inter_size := interaction.map_size if interaction != null and interaction._has_origin else 0
 	var inter_cell := interaction.cell_size if interaction != null else 0.0
 	var drain_rate := (1.0 / maxf(drain_lifetime, 0.25)) if drain_lifetime > 0.0 else 0.0
@@ -451,10 +457,20 @@ func step(
 	@warning_ignore("integer_division")
 	var groups_y := GRID_HEIGHT / 8
 
+	# Validate both parities before opening the list. Never bind an invalid set.
+	var sets := [_get_swe_set0(0, 1, feedback_rid, inter_map), _get_swe_set0(1, 0, feedback_rid, inter_map)]
+	if not set1.is_valid() or not sets[0].is_valid() or not sets[1].is_valid():
+		push_error("GREOceanDeckWater: uniform set creation failed. Disabling deck water and hull masks.")
+		context.failed = true
+		active_mask_count = 0
+		for slot in _slots:
+			slot[&'has_deck'] = false
+		return
+
 	var cl := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(cl, _swe_pipeline)
 	for sub in SUBSTEPS:
 		var write_parity := 1 - _read_parity
-		var set0 := _get_swe_set0(_read_parity, write_parity, feedback_rid, inter_state_rid)
 		var pc := GRERenderingContext.create_push_constant([
 			dt_sub,
 			sub,
@@ -470,8 +486,7 @@ func step(
 			dispatch_layers,
 			drain_rate,
 		])
-		rd.compute_list_bind_compute_pipeline(cl, _swe_pipeline)
-		rd.compute_list_bind_uniform_set(cl, set0, 0)
+		rd.compute_list_bind_uniform_set(cl, sets[_read_parity], 0)
 		rd.compute_list_bind_uniform_set(cl, set1, 1)
 		rd.compute_list_set_push_constant(cl, pc, pc.size())
 		rd.compute_list_dispatch(cl, groups_x, groups_y, dispatch_layers)
@@ -485,8 +500,8 @@ func step(
 	aux_texture.texture_rd_rid = _aux_rids[_read_parity]
 
 
-func _get_swe_set0(read_p : int, write_p : int, feedback_rid : RID, inter_state_rid : RID) -> RID:
-	var key := Vector4i(read_p, write_p, int(feedback_rid.get_id() & 0x7fffffff), int(inter_state_rid.get_id() & 0x7fffffff))
+func _get_swe_set0(read_p : int, write_p : int, feedback_rid : RID, inter_map : RID) -> RID:
+	var key := Vector4i(read_p, write_p, int(feedback_rid.get_id() & 0x7fffffff), int(inter_map.get_id() & 0x7fffffff))
 	var existing : RID = _swe_set0_cache.get(key, RID())
 	if existing.is_valid() and context.device.uniform_set_is_valid(existing):
 		return existing
@@ -498,7 +513,7 @@ func _get_swe_set0(read_p : int, write_p : int, feedback_rid : RID, inter_state_
 		GRERenderingContext.image_uniform(4, _aux_rids[read_p]),
 		GRERenderingContext.image_uniform(5, _aux_rids[write_p]),
 		GRERenderingContext.buffer_uniform(6, feedback_rid),
-		GRERenderingContext.buffer_uniform(7, inter_state_rid),
+		GRERenderingContext.sampled_uniform(7, _displacement_sampler, inter_map),
 	], _swe_shader, 0)
 	_swe_set0_cache[key] = created
 	return created

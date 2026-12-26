@@ -1547,32 +1547,41 @@ void fragment() {
 		float hit_distance = 0.0;
 		vec3 reflection_uv = planar_reflection_project(ray_end);
 		for (int i = 0; i < PLANAR_REFLECTION_STEPS && reflection_uv.z > 0.0; ++i) {
-					float surface_distance = textureLod(planar_reflection_distance, reflection_uv.xy, 0.0).r;
+			float surface_distance = textureLod(planar_reflection_distance, reflection_uv.xy, 0.0).r;
 			if (surface_distance <= 0.0)
 				break;
 			vec3 texel_ray = ray_end.w > 0.0 ? normalize(ray_end.xyz - planar_reflection_camera_position) : reflection_direction;
 			vec3 surface = planar_reflection_camera_position + texel_ray * surface_distance;
-			hit_distance = max(dot(surface - water_world_position, reflection_direction), 0.0);
+			hit_distance = dot(surface - water_world_position, reflection_direction);
+			// At grazing angles the mirrored camera may see a hull between
+			// itself and this wave. A hit behind the ray origin is not a
+			// reflection. Clamping it to zero smears the hull to the horizon.
+			if (hit_distance <= 0.0) {
+				reflection_uv.z = 0.0;
+				break;
+			}
 			ray_end = vec4(water_world_position + reflection_direction * hit_distance, 1.0);
 			reflection_uv = planar_reflection_project(ray_end);
 		}
-		// Averaged over the reflection's footprint (reflection_footprint()), as the
-		// mirrored camera sees it: where rays turned along and across the plane of
-		// incidence by a small angle meet the same distance.
-		const float FOOTPRINT_PROBE = 0.01;
-		vec3 along = elevation_axis(reflection_direction);
-		vec3 across = cross(reflection_direction, along);
-		vec4 probe_along = ray_end.w > 0.0 ? vec4(water_world_position + normalize(reflection_direction + along * FOOTPRINT_PROBE) * hit_distance, 1.0) : vec4(normalize(reflection_direction + along * FOOTPRINT_PROBE), 0.0);
-		vec4 probe_across = ray_end.w > 0.0 ? vec4(water_world_position + normalize(reflection_direction + across * FOOTPRINT_PROBE) * hit_distance, 1.0) : vec4(normalize(reflection_direction + across * FOOTPRINT_PROBE), 0.0);
-		vec2 footprint = reflection_footprint(aniso_roughness, no_v);
-		vec2 major_uv = (planar_reflection_project(probe_along).xy - reflection_uv.xy) / FOOTPRINT_PROBE * footprint.x;
-		float minor_texels = length((planar_reflection_project(probe_across).xy - reflection_uv.xy) / FOOTPRINT_PROBE * footprint.y * vec2(textureSize(planar_reflection_texture, 0)));
-		vec2 reads = image_footprint_reads(length(major_uv * vec2(textureSize(planar_reflection_texture, 0))), minor_texels);
-		for (int t = 0; t < int(reads.x); ++t) {
-					planar_sample += textureLod(planar_reflection_texture, reflection_uv.xy + major_uv * ((float(t) + 0.5) / reads.x - 0.5), reads.y);
+		if (reflection_uv.z > 0.0) {
+			// Averaged over the reflection's footprint (reflection_footprint()), as the
+			// mirrored camera sees it: where rays turned along and across the plane of
+			// incidence by a small angle meet the same distance.
+			const float FOOTPRINT_PROBE = 0.01;
+			vec3 along = elevation_axis(reflection_direction);
+			vec3 across = cross(reflection_direction, along);
+			vec4 probe_along = ray_end.w > 0.0 ? vec4(water_world_position + normalize(reflection_direction + along * FOOTPRINT_PROBE) * hit_distance, 1.0) : vec4(normalize(reflection_direction + along * FOOTPRINT_PROBE), 0.0);
+			vec4 probe_across = ray_end.w > 0.0 ? vec4(water_world_position + normalize(reflection_direction + across * FOOTPRINT_PROBE) * hit_distance, 1.0) : vec4(normalize(reflection_direction + across * FOOTPRINT_PROBE), 0.0);
+			vec2 footprint = reflection_footprint(aniso_roughness, no_v);
+			vec2 major_uv = (planar_reflection_project(probe_along).xy - reflection_uv.xy) / FOOTPRINT_PROBE * footprint.x;
+			float minor_texels = length((planar_reflection_project(probe_across).xy - reflection_uv.xy) / FOOTPRINT_PROBE * footprint.y * vec2(textureSize(planar_reflection_texture, 0)));
+			vec2 reads = image_footprint_reads(length(major_uv * vec2(textureSize(planar_reflection_texture, 0))), minor_texels);
+			for (int t = 0; t < int(reads.x); ++t) {
+				planar_sample += textureLod(planar_reflection_texture, reflection_uv.xy + major_uv * ((float(t) + 0.5) / reads.x - 0.5), reads.y);
+			}
+			planar_sample /= reads.x;
+			planar_coverage = planar_reflection_strength;
 		}
-		planar_sample /= reads.x;
-		planar_coverage = planar_reflection_strength * reflection_uv.z;
 	} else if (!from_below && screen_space_reflections_enabled) {
 		vec3 reflection_view = (VIEW_MATRIX * vec4(reflection_direction, 0.0)).xyz;
 		vec3 hit = find_reflected_scene(VERTEX, reflection_view, PROJECTION_MATRIX, INV_PROJECTION_MATRIX);
