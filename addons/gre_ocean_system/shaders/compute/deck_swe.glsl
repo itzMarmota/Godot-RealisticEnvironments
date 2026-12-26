@@ -52,20 +52,6 @@ layout(std430, set = 0, binding = 6) restrict buffer FeedbackBuffer {
 layout(std430, set = 0, binding = 7) restrict readonly buffer InteractionStateBuffer {
 	vec2 interaction_state[];
 };
-// 3D airborne bow-sheet re-entry intake per cell: 4 fixed-point (x1024) ints [dh, dhu, dhv, dfoam_mass].
-layout(std430, set = 0, binding = 8) restrict buffer DeckIntakeBuffer {
-	int deck_intake[];
-};
-struct WaterfallSource {
-	vec4 pos_flux; // xyz = world spout pos, w = volume flux (m^3)
-	vec4 vel_foam; // xyz = world launch vel, w = foam concentration
-};
-// Overboard scupper and gunwale waterfall emitters consumed each tick by fluid_sim.glsl.
-layout(std430, set = 0, binding = 9) restrict buffer WaterfallEmitBuffer {
-	uvec4 waterfall_count;
-	WaterfallSource waterfall_sources[];
-};
-const uint MAX_WATERFALL_SOURCES = 1024u;
 
 layout(push_constant) restrict readonly uniform PushConstants {
 	float dt;
@@ -80,6 +66,7 @@ layout(push_constant) restrict readonly uniform PushConstants {
 	int inter_map_size;
 	float inter_cell_size;
 	uint active_ship_count;
+	float deck_drain_rate;
 };
 
 #define OCEAN_SAMPLING_SET 1
@@ -92,10 +79,9 @@ const float EPS_H = 0.0025;
 const float DRY_H = 1e-5;
 const float MAX_DEPTH = 0.65;
 const float MANNING_CF = 0.016;
-const float SCUPPER_COEFF = 0.42;
-const float BILGE_BAIL_RATE = 0.018;
+const float SCUPPER_COEFF = 0.55;
 const float FOAM_DECAY_RATE = 1.15;
-const float WETNESS_DRY_RATE = 0.085;
+const float WETNESS_DRY_RATE = 0.14;
 
 vec2 desingularize_vel(float h, vec2 hu, float max_speed) {
 	if (h <= DRY_H) {
@@ -275,14 +261,9 @@ void main() {
 	}
 	int layer = gid.z;
 	DeckShip ship = ships[layer];
-	int intake_base = ((layer * grid_dim.y + gid.y) * grid_dim.x + gid.x) * 4;
 
 	// Newly assigned ship slot: start clean and dry on substep 0.
 	if (substep_index == 0u && ship.body_ang_accel_local.w > 0.5) {
-		deck_intake[intake_base] = 0;
-		deck_intake[intake_base + 1] = 0;
-		deck_intake[intake_base + 2] = 0;
-		deck_intake[intake_base + 3] = 0;
 		imageStore(state_out, gid, vec4(0.0));
 		imageStore(aux_out, gid, vec4(0.0));
 		return;
@@ -291,12 +272,6 @@ void main() {
 	vec4 topo_C = imageLoad(topo_img, gid);
 	// Outside open-sea cells stay zeroed; perimeter interior cells evaluate sea overtopping directly.
 	if (topo_C.g < 0.5) {
-		if (substep_index == 0u && deck_intake[intake_base] != 0) {
-			deck_intake[intake_base] = 0;
-			deck_intake[intake_base + 1] = 0;
-			deck_intake[intake_base + 2] = 0;
-			deck_intake[intake_base + 3] = 0;
-		}
 		imageStore(state_out, gid, vec4(0.0));
 		imageStore(aux_out, gid, vec4(0.0));
 		return;
@@ -311,20 +286,6 @@ void main() {
 
 	vec2 local_xz = ship.grid_params.xy + (vec2(gid.xy) + 0.5) * vec2(dx, dz);
 	vec4 s_C = imageLoad(state_in, gid);
-	// Consume airborne 3D bow-sheet water landing onto this deck cell on substep 0.
-	if (substep_index == 0u && deck_intake[intake_base] != 0) {
-		float in_dh = max(float(atomicExchange(deck_intake[intake_base], 0)) / 1024.0, 0.0);
-		float in_dhu = float(atomicExchange(deck_intake[intake_base + 1], 0)) / 1024.0;
-		float in_dhv = float(atomicExchange(deck_intake[intake_base + 2], 0)) / 1024.0;
-		float in_dfm = max(float(atomicExchange(deck_intake[intake_base + 3], 0)) / 1024.0, 0.0);
-		if (in_dh > 1e-5) {
-			float prev_foam_mass = s_C.x * s_C.w;
-			s_C.x = min(s_C.x + in_dh, MAX_DEPTH);
-			s_C.y += in_dhu;
-			s_C.z += in_dhv;
-			s_C.w = clamp((prev_foam_mass + in_dfm) / max(s_C.x, 1e-3), 0.0, 0.85);
-		}
-	}
 	vec4 a_C = imageLoad(aux_in, gid);
 	float b_C = topo_C.r;
 
@@ -466,11 +427,20 @@ void main() {
 			h_new -= scupper_dh;
 			hu_new *= ratio;
 			drained_h += scupper_dh;
-		} else if (ship.hull_params.z < 0.5) {
-			float bail_dh = min(h_new, BILGE_BAIL_RATE * eff_dt);
-			float ratio = (h_new - bail_dh) / h_new;
-			h_new -= bail_dh;
+		}
+
+		// Hull drainage lifecycle: drains pooled deck/bilge water smoothly over time
+		// (scuppers, plank seams, bilge pumps) with a gentle floor rate so thin residual
+		// puddles finish draining cleanly to dry instead of lingering indefinitely.
+		if (h_new > DRY_H && deck_drain_rate > 0.0) {
+			float eff_rate = ship.hull_params.z > 0.5 ? deck_drain_rate : (deck_drain_rate * 0.75);
+			float exp_dh = h_new * (1.0 - exp(-eff_rate * eff_dt));
+			float floor_dh = (0.014 * (eff_rate / 0.1667)) * eff_dt;
+			float life_dh = min(h_new, max(exp_dh, floor_dh));
+			float ratio = (h_new - life_dh) / h_new;
+			h_new -= life_dh;
 			hu_new *= ratio;
+			drained_h += life_dh * 0.35;
 		}
 
 		// Clamp final velocity to CFL limit.
@@ -498,35 +468,11 @@ void main() {
 		h_new = 0.0;
 	}
 
-	// Closed-loop feedback: overboard waterfalls churn foam and ripples in the sea alongside the hull,
-	// and spawn 3D falling liquid streams from scupper ports and overflowing bulwarks.
-	if (drained_h > 1e-4) {
+	// Closed-loop feedback: overboard drainage churns foam and ripples in the sea alongside the hull.
+	if (drained_h > 1e-4 && near_sea) {
 		float area_cell = dx * dz;
-		if (near_sea) {
-			vec2 drop_xz = sea_world_pos + sea_out_dir_world * 0.45;
-			deposit_ocean_feedback(drop_xz, drained_h * area_cell * 20.0, -drained_h * area_cell * 7.0);
-		}
-		bool is_scupper_port = ((gid.y & 7) == 2);
-		if (substep_index == substep_count - 1u && drained_h > 0.0005 && (near_sea || is_scupper_port)) {
-			// Compute outward hull normal and world spout position at deck/scupper height.
-			float in_wl = imageLoad(topo_img, ivec3(max(gid.x - 3, 0), gid.y, layer)).g;
-			float in_el = imageLoad(topo_img, ivec3(min(gid.x + 3, grid_dim.x - 1), gid.y, layer)).g;
-			float in_nl = imageLoad(topo_img, ivec3(gid.x, max(gid.y - 3, 0), layer)).g;
-			float in_sl = imageLoad(topo_img, ivec3(gid.x, min(gid.y + 3, grid_dim.y - 1), layer)).g;
-			vec2 g_in = vec2(in_el - in_wl, in_sl - in_nl);
-			vec2 n_loc = length(g_in) > 1e-3 ? normalize(-g_in) : normalize(local_xz + vec2(1e-4, 0.0));
-			vec3 spout_local = vec3(local_xz.x + n_loc.x * (dx * 2.2), b_C + 0.04, local_xz.y + n_loc.y * (dz * 2.2));
-			vec3 spout_world = (ship.local_to_world * vec4(spout_local, 1.0)).xyz;
-			vec3 n_world = normalize(mat3(ship.local_to_world) * vec3(n_loc.x, -0.12, n_loc.y));
-			float jet_spd = clamp(1.1 + sqrt(2.0 * gy * max(h_new, 0.04)) * 0.65, 1.1, 3.8);
-			vec3 v_ship_pt = ship.body_linear_vel.xyz + mat3(ship.local_to_world) * cross(omega, spout_local - com_local);
-			uint w_slot = atomicAdd(waterfall_count.x, 1u);
-			if (w_slot < MAX_WATERFALL_SOURCES) {
-				float flux_vol = drained_h * float(substep_count) * area_cell * (is_scupper_port && !near_sea ? 4.5 : 1.5);
-				waterfall_sources[w_slot].pos_flux = vec4(spout_world, flux_vol);
-				waterfall_sources[w_slot].vel_foam = vec4(v_ship_pt + n_world * jet_spd, clamp(foam_conc + 0.28, 0.25, 0.85));
-			}
-		}
+		vec2 drop_xz = sea_world_pos + sea_out_dir_world * 0.45;
+		deposit_ocean_feedback(drop_xz, drained_h * area_cell * 20.0, -drained_h * area_cell * 7.0);
 	}
 
 	// Update surface wetness, turbulent energy and smoothed velocity for water & wet-wood rendering.

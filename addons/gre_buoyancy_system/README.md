@@ -51,10 +51,9 @@ Requires `gre_core`, and water that registers a `GREWaterSurface` (e.g.
   hull occupancy volume) from the body's visual meshes and reports it with the
   hull's 6-DOF kinematics. The ocean uses it to mask open-ocean waves inside the
   hull, drive local 3D MLS-MPM fluid collisions around the flared bow/sides,
-  simulate green-water overtopping and sloshing on recessed decks
-  (`deck_water_strength` scales it; 0 turns it off), and feed flooded-water
-  weight and centre of mass back (`GREWaterSurface.get_deck_water_load()`) so
-  water taken over the bow weighs the bow down until it drains.
+  and simulate purely visual green-water overtopping, sloshing and timed hull
+  drainage on recessed decks (`deck_water_strength` scales it; 0 turns it off)
+  without applying water weight or torque back onto the hull.
 - **Start.** The body is held frozen until its first water sample arrives (a
   few frames), then released.
 

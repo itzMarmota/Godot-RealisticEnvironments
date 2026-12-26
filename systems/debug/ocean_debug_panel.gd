@@ -232,7 +232,7 @@ func _add_ocean_controls(parent : VBoxContainer) -> void:
 			water.deck_water_intensity = value
 	)
 
-	var spray_sheet_intensity := _add_float_row(parent, "3D Bow Sheet & Waterfalls", "Strength of 3D overturning bow wave sheets and overboard scupper waterfalls coupled to deck water (1 = physical, 0 = off).", 0.0, 4.0, 0.01, true)
+	var spray_sheet_intensity := _add_float_row(parent, "3D Hull Fluid / Splash", "Strength of local 3D MLS-MPM bow wave sheets and airborne splashes around the closest hull (1 = physical, 0 = off).", 0.0, 4.0, 0.01, true)
 	spray_sheet_intensity.name = "SpraySheetIntensity"
 	spray_sheet_intensity.value_changed.connect(func(value : float) -> void:
 		if not _is_syncing and water:

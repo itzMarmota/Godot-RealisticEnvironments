@@ -297,11 +297,13 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
   contour, `B` hull bottom, `A` local rim height) plus a `40 × 28 × 80` 3D solid
   hull occupancy volume (`sdf3d_occupancy`). `water.gdshaderinc` masks open-ocean
   waves inside nearby hull cavities (`topo.g > 0.66`). Up to 4 nearby decked hulls
-  run a non-inertial 2.5D shallow-water solver (`deck_swe.glsl`, 6 substeps/tick),
-  async volume/CoM load reduction (`deck_reduce.glsl` → `GREWaterSurface.get_deck_water_load()`),
-  and displaced pure-water deck rendering (`deck_water.gdshader`, render priority −19).
+  run a purely visual non-inertial 2.5D shallow-water solver (`deck_swe.glsl`, 6
+  substeps/tick, with configurable timed hull drainage via
+  `GREOceanSystem.deck_water_lifetime`) and displaced pure-water deck rendering
+  (`deck_water.gdshader`, render priority −19); neither deck water nor 3D splashes
+  apply weight or torque back onto the hull.
 - Local 3D ship-water fluid (`GREOceanFluid3D`, Route A):
-  a world-aligned sliding Narrow-Band GPU MLS-MPM solver (`mpm_fluid.glsl`: `80 × 40 × 128`
+  a world-aligned sliding Narrow-Band GPU MLS-MPM solver (`mpm_fluid.glsl`: `104 × 38 × 104`
   grid, 128K recycled particles, 3 substeps/tick, 2-pass Eulerian-density Tait EOS with
   zero tensile stress) around the closest active hull, coupled to multi-cascade FFT ocean
   heights/orbital velocities (`ocean_sampling.glslinc`) and a GPU-baked `R16F` 3D hull SDF
@@ -330,6 +332,7 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
   `.godot/imported/<name>-*` of every shader using it (touching is not
   enough). `ocean_sampling.glslinc` → `surface_query.glsl`, `deck_swe.glsl`,
   `mpm_fluid.glsl`;
+  `ocean_surface_optics.gdshaderinc` → `deck_water.gdshader`, `fluid_surface.gdshader`;
   `interaction_common.glslinc` → `interaction_source.glsl`,
   `interaction_output.glsl`, `interaction_foam.glsl`, `surface_query.glsl`,
   `deck_swe.glsl`;

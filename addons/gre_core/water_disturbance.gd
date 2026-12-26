@@ -29,9 +29,8 @@ var linear_velocity := Vector3.ZERO
 var angular_velocity := Vector3.ZERO
 ## Body-space centre of mass (m).
 var center_of_mass_local := Vector3.ZERO
-## Calm-water draft (m) and nominal displaced water volume (m^3).
+## Calm-water draft (m).
 var draft := 0.3
-var displaced_volume := 1.0
 ## Ship-local 2.5D hull and deck topography baked once from the body's visual meshes.
 var topography : GREHullTopography
 ## Scales green-water overtopping and deck shallow-water simulation: 1 physical, 0 off.

@@ -23,9 +23,9 @@ First open-source release.
     `interaction_cell_size`).
   - Automatic ship-local hull/deck topography (`GREHullTopography`: smooth 2D
     Euclidean SDF mask + `40×28×80` 3D solid hull occupancy) masks open-ocean
-    waves inside 3D hull cavities and drives a non-inertial 2.5D deck
-    shallow-water solver (`GREOceanSystem.deck_water_intensity`) with async
-    flooded-water weight/CoM feedback to `GREBuoyantBody`.
+    waves inside 3D hull cavities and drives a purely visual non-inertial 2.5D
+    deck shallow-water solver (`GREOceanSystem.deck_water_intensity`,
+    `deck_water_lifetime`) with timed hull drainage.
   - Local Narrow-Band GPU MLS-MPM 3D fluid solver (`GREOceanSystem.spray_sheet_intensity`)
     around the closest active hull, coupled to multi-cascade FFT ocean waves and
     a GPU-baked 3D hull SDF, rendered with 3D anisotropic ellipsoid splatting
@@ -42,7 +42,7 @@ First open-source release.
   and other hulls' (`wave_response`).
 - Hitbox damage: grouped health and hit effects.
 - `gre_core`: the `GREWaterSurface` (water queries, surface drift, hull
-  disturbances, deck water loads, wave response) and `GREWindSource` contracts
+  disturbances, wave response) and `GREWindSource` contracts
   the systems talk through, `GREHullTopography` (automatic 2D SDF deck bathymetry
   and 3D hull occupancy baking), `GREWaterMask` (keeps the water out of open
   hulls; **Fit to Hull** makes its lid), and RenderingDevice helpers.

@@ -81,8 +81,6 @@ var _disturbances := {}  # owner_id -> GREWaterDisturbance (copies)
 ## Owner id -> [position (x, z), physics frame, velocity through the water (x, z)] of its
 ## hull at its last report.
 var _hull_motions := {}
-## Owner id -> Vector4(volume_m3, local_com_x, local_com_y, local_com_z) of water on its deck.
-var _deck_water_loads := {}
 ## Owner id -> how much of the interactive waves its results include (set_query_wave_response()).
 var _wave_responses := {}
 ## The owner whose points get the interactive waves' drawn height (0: none).
@@ -193,7 +191,6 @@ func submit_disturbance(disturbance_owner : Object, disturbance : GREWaterDistur
 	copy.angular_velocity = disturbance.angular_velocity
 	copy.center_of_mass_local = disturbance.center_of_mass_local
 	copy.draft = disturbance.draft
-	copy.displaced_volume = disturbance.displaced_volume
 	copy.topography = disturbance.topography
 	copy.deck_water_strength = disturbance.deck_water_strength
 	# Its velocity through the water, from its last report one tick before (none after a
@@ -214,16 +211,6 @@ func release_disturbance(disturbance_owner : Object) -> void:
 	var owner_id := disturbance_owner.get_instance_id()
 	_disturbances.erase(owner_id)
 	_hull_motions.erase(owner_id)
-	_deck_water_loads.erase(owner_id)
-
-
-func get_deck_water_load(disturbance_owner : Object) -> Vector4:
-	return _deck_water_loads.get(disturbance_owner.get_instance_id(), Vector4.ZERO)
-
-
-## Updates the deck-water loads reported by get_deck_water_load() (owner id -> Vector4).
-func set_deck_water_loads(loads : Dictionary) -> void:
-	_deck_water_loads = loads
 
 
 ## The latest hull reported per owner (owner instance id -> GREWaterDisturbance).

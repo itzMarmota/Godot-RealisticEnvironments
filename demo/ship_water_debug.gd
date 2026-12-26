@@ -162,6 +162,8 @@ var _speed_slider : HSlider
 var _speed_value_label : Label
 var _deck_slider : HSlider
 var _deck_value_label : Label
+var _drain_slider : HSlider
+var _drain_value_label : Label
 var _spray_slider : HSlider
 var _spray_value_label : Label
 var _cruise_check : CheckBox
@@ -480,15 +482,10 @@ func _update_telemetry() -> void:
 	var horiz_speed := Vector2(vel.x, vel.z).length()
 	var pitch_deg := rad_to_deg(_ship.rotation.x)
 	var roll_deg := rad_to_deg(_ship.rotation.z)
-	var deck_vol := 0.0
-	var surface := GREWaterSurface.find(self)
-	if surface != null and _buoyant != null:
-		var load_vec : Vector4 = surface.get_deck_water_load(_ship)
-		deck_vol = load_vec.x
 	_telemetry_label.text = (
 		"FPS: %d | Speed: %.1f m/s | Vy: %+.1f m/s\n"
-		+ "Pitch: %+.1f deg | Roll: %+.1f deg | Deck: %.2f m3"
-	) % [fps, horiz_speed, vel.y, pitch_deg, roll_deg, deck_vol]
+		+ "Pitch: %+.1f deg | Roll: %+.1f deg"
+	) % [fps, horiz_speed, vel.y, pitch_deg, roll_deg]
 
 
 func _build_ui() -> void:
@@ -636,6 +633,14 @@ func _build_ui() -> void:
 	_deck_slider.value_changed.connect(func(v : float) -> void:
 		water.deck_water_intensity = v
 		_deck_value_label.text = "%.2f" % v
+	)
+
+	var drain_widgets := _add_slider(root_box, "Deck Drain Life", 0.0, 20.0, 0.5, water.deck_water_lifetime, "s")
+	_drain_slider = drain_widgets[0]
+	_drain_value_label = drain_widgets[1]
+	_drain_slider.value_changed.connect(func(v : float) -> void:
+		water.deck_water_lifetime = v
+		_drain_value_label.text = "%.1f s" % v
 	)
 
 	var spray_widgets := _add_slider(root_box, "3D Splash/Sheet (Step 2)", 0.0, 2.5, 0.05, water.spray_sheet_intensity, "")

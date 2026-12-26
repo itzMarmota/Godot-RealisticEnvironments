@@ -44,11 +44,11 @@
 - **开放船体、甲板上浪与船周局部 3D MLS-MPM 流体。** 水面跳过 `GREWaterMask` 盖子
   在模板缓冲中标记的像素（见 `gre_core`），并依据附近船体上报的 `GREHullTopography`
   （平滑 2D 欧氏 SDF 轮廓掩码）自动剔除穿入三维船腔的公海波浪。对于相机附近具有凹陷
-  甲板的船只（最多 4 艘），船体非惯性系 2.5D 浅水方程求解器（`deck_water_intensity`）
-  实时模拟风浪越过船舷、船首拍击爬高、甲板火炮与桅杆绕流、木板动态打湿及排水孔泄流，
-  并复用主海洋的折射、焦散与反射光学渲染。围绕离相机最近的活动船体，一套世界对齐滑动
-  窗口的 **GPU 窄带 MLS-MPM 三维流体求解器**（`spray_sheet_intensity`，`80×40×128`
-  网格、128K 循环粒子）将多级联 FFT 波高与轨道速度场同 GPU 烘焙的三维船体 SDF
+  甲板的船只（最多 4 艘），纯视觉的船体非惯性系 2.5D 浅水方程求解器
+  （`deck_water_intensity`、`deck_water_lifetime`）实时模拟风浪越过船舷、船首拍击爬高、
+  甲板火炮与桅杆绕流、木板动态打湿及定时排水泄流，并复用主海洋的折射、焦散与反射光学
+  渲染。围绕离相机最近的活动船体，一套世界对齐滑动窗口的 **GPU 窄带 MLS-MPM 三维流体
+  求解器**（`spray_sheet_intensity`，`104×38×104` 网格、128K 循环粒子）将多级联 FFT 波高与轨道速度场同 GPU 烘焙的三维船体 SDF
   （`hull_sdf_3d.glsl`）耦合，自然产生船首挤起水幕、翻卷尾浪与多尺度飞溅水滴，并采用
   三维各向异性椭球投影（Yu & Turk 2013）与 Narrow-Range 深度滤波（Truong & Yuksel
   2018）以纯水折射/反射光学渲染（当前甲板水与 3D 流体已暂时关闭泡沫，待纯船-水交互
@@ -79,7 +79,7 @@
 | Foam | `foam_color`、`foam_intensity`、`foam_roughness`、泡沫纹理及其平铺尺寸。 |
 | Sky | `sky_source_path`、反射强度和 F0、太阳高光；**Manual Sky** 中是没有天空源时使用的值。 |
 | Reflections | `reflection_mode`：`SKY_ONLY`、`SCREEN_SPACE` 或 `PLANAR`（默认），以及平面反射的分辨率和裁剪。渲染层 20（`reflection_water_layer`）留给水面专用。 |
-| Interactive Waves | `interaction_map_size`（Off、256、512 或 1024 个格子）和 `interaction_cell_size`（默认 0.25 米）：两者共同决定相机周围船体能激起波浪的窗口（512 × 0.25 米 = 128 米）。窗口以相机为中心（转动相机不会改变它），并在边缘淡出。`deck_water_intensity`（1 = 物理强度，0 = 关闭甲板上浪但保留三维船腔海面遮罩）控制凹陷船只甲板的绿水越浪与晃荡强度；`spray_sheet_intensity`（1 = 物理强度，0 = 关闭）控制最近船体周围的 GPU 窄带 MLS-MPM 三维流体模拟强度。 |
+| Interactive Waves | `interaction_map_size`（Off、256、512 或 1024 个格子）和 `interaction_cell_size`（默认 0.25 米）：两者共同决定相机周围船体能激起波浪的窗口（512 × 0.25 米 = 128 米）。窗口以相机为中心（转动相机不会改变它），并在边缘淡出。`deck_water_intensity`（1 = 物理强度，0 = 关闭甲板上浪但保留三维船腔海面遮罩）控制凹陷船只甲板的纯视觉绿水越浪与晃荡强度，`deck_water_lifetime`（默认 6 秒，0 = 仅舷墙/排水孔流出）控制甲板积水的自然排水生命周期；`spray_sheet_intensity`（1 = 物理强度，0 = 关闭）控制最近船体周围的 GPU 窄带 MLS-MPM 三维流体模拟强度。 |
 | Quality | `shader_quality`（`LOW`、`MEDIUM`、`HIGH`）、`simulation_map_size`（128–1024）、`max_wave_phase_step`、`fragment_cascade_limit`、`use_bicubic_normals`、`mesh_base_cell_size`。 |
 | Material | `water_material`：海洋复制的材质模板。海洋用一份私有副本渲染。 |
 

@@ -195,3 +195,33 @@ static func create_float_push_constant(values : Array) -> PackedByteArray:
 	if bytes.size() > 128:
 		push_error("Push constant of %d bytes exceeds the 128 bytes every device supports." % bytes.size())
 	return bytes
+
+
+## Frees every valid cached uniform set RID in cache on device and clears cache.
+func free_uniform_set_cache(cache : Dictionary) -> void:
+	if device != null:
+		for set_val in cache.values():
+			var set_rid : RID = set_val
+			if set_rid.is_valid() and device.uniform_set_is_valid(set_rid):
+				device.free_rid(set_rid)
+	cache.clear()
+
+
+## Packs a Transform3D into 16 column-major GLSL mat4 floats at offset o.
+static func write_transform_mat4(buf : PackedFloat32Array, o : int, xf : Transform3D) -> void:
+	var bx := xf.basis.x
+	var by := xf.basis.y
+	var bz := xf.basis.z
+	var p := xf.origin
+	buf[o] = bx.x; buf[o + 1] = bx.y; buf[o + 2] = bx.z; buf[o + 3] = 0.0
+	buf[o + 4] = by.x; buf[o + 5] = by.y; buf[o + 6] = by.z; buf[o + 7] = 0.0
+	buf[o + 8] = bz.x; buf[o + 9] = bz.y; buf[o + 10] = bz.z; buf[o + 11] = 0.0
+	buf[o + 12] = p.x; buf[o + 13] = p.y; buf[o + 14] = p.z; buf[o + 15] = 1.0
+
+
+## Packs a Projection into 16 column-major GLSL mat4 floats at offset o.
+static func write_projection_mat4(buf : PackedFloat32Array, o : int, proj : Projection) -> void:
+	buf[o] = proj.x.x; buf[o + 1] = proj.x.y; buf[o + 2] = proj.x.z; buf[o + 3] = proj.x.w
+	buf[o + 4] = proj.y.x; buf[o + 5] = proj.y.y; buf[o + 6] = proj.y.z; buf[o + 7] = proj.y.w
+	buf[o + 8] = proj.z.x; buf[o + 9] = proj.z.y; buf[o + 10] = proj.z.z; buf[o + 11] = proj.z.w
+	buf[o + 12] = proj.w.x; buf[o + 13] = proj.w.y; buf[o + 14] = proj.w.z; buf[o + 15] = proj.w.w

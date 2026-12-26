@@ -7,19 +7,14 @@ class_name GREOceanDeckWater extends RefCounted
 ##   water.gdshaderinc masks out open-ocean ghost waves inside 3D hull cavities.
 ## - Steps deck_swe.glsl (SUBSTEPS per physics tick) on floodable decks and open bilges,
 ##   coupling live multi-cascade FFT + interactive ocean waves, slamming run-up, 6-DOF
-##   ship accelerations, obstacle diffraction, deck wetting and scupper drainage.
-## - Reduces deck water volume and centre of mass via deck_reduce.glsl (async readback,
-##   zero GPU stall) so GREBuoyantBody feels the real weight and pitch/roll moment of
-##   green water taken over the bow.
+##   ship accelerations, obstacle diffraction, deck wetting and timed hull drainage.
+##   Deck water is purely visual and applies no weight or torque back onto the hull.
 
 const SHADER_DIR := 'res://addons/gre_ocean_system/shaders/compute/'
 const DECK_SHADER := preload('res://addons/gre_ocean_system/shaders/spatial/deck_water.gdshader')
 const MAX_SHIPS := 4
 const MAX_CASCADES := 8
 const CASCADE_BUFFER_BYTES := MAX_CASCADES * GREOceanSurfaceQueries.FLOATS_PER_CASCADE * 4
-const MAX_WATERFALL_SOURCES := 1024
-const INTAKE_BUFFER_BYTES := MAX_SHIPS * GREHullTopography.GRID_WIDTH * GREHullTopography.GRID_HEIGHT * 16
-const WATERFALL_BUFFER_BYTES := 16 + MAX_WATERFALL_SOURCES * 32
 const GRID_WIDTH := GREHullTopography.GRID_WIDTH
 const GRID_HEIGHT := GREHullTopography.GRID_HEIGHT
 const SUBSTEPS := 6
@@ -37,14 +32,9 @@ var aux_texture : Texture2DArrayRD
 
 var _swe_shader := RID()
 var _swe_pipeline := RID()
-var _reduce_shader := RID()
-var _reduce_pipeline := RID()
 
 var _ship_buffer : GRERenderingContext.Descriptor
-var _load_buffer : GRERenderingContext.Descriptor
 var _cascade_buffer : GRERenderingContext.Descriptor
-var intake_buffer : GRERenderingContext.Descriptor
-var waterfall_buffer : GRERenderingContext.Descriptor
 var _dummy_feedback : GRERenderingContext.Descriptor
 var _dummy_inter_state : GRERenderingContext.Descriptor
 var _dummy_disp_array := RID()
@@ -58,7 +48,6 @@ var _read_parity := 0
 
 var _swe_set0_cache := {}
 var _ocean_set1_cache := {}
-var _reduce_sets : Array[RID] = [RID(), RID()]
 
 ## Slot state per layer 0..MAX_SHIPS-1: {owner_id, topography_id, last_frame, has_deck,
 ## prev_lin_vel, prev_ang_local, has_kinematics}.
@@ -67,7 +56,6 @@ var _frame_counter := 0
 
 ## Active hull mask uniforms pushed to water.gdshaderinc each tick.
 var active_mask_count := 0
-var active_ship_layers := 0
 var active_world_to_local : Array[Transform3D] = []
 var active_grid_bounds : Array[Vector4] = []
 var active_height_limits : Array[Vector2] = []
@@ -76,11 +64,6 @@ var active_height_limits : Array[Vector2] = []
 var _mesh_instances : Array[MeshInstance3D] = []
 var _materials : Array[ShaderMaterial] = []
 var _grid_mesh : ArrayMesh
-
-## Async readback state for two-way deck-water load feedback.
-var _readback_pending := false
-var _readback_owners : PackedInt64Array = PackedInt64Array()
-var _latest_loads := {} # owner_id -> Vector4(volume_m3, com_x, com_y, com_z)
 var _released := false
 
 
@@ -90,26 +73,16 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 	var rd := context.device
 
 	_swe_shader = context.load_shader(SHADER_DIR + 'deck_swe.glsl')
-	_reduce_shader = context.load_shader(SHADER_DIR + 'deck_reduce.glsl')
 	if context.failed:
 		return
-	_swe_pipeline = rd.compute_pipeline_create(_swe_shader)
-	_reduce_pipeline = rd.compute_pipeline_create(_reduce_shader)
-	if not _swe_pipeline.is_valid() or not _reduce_pipeline.is_valid():
-		context.failed = true
-		return
+	_swe_pipeline = context.create_compute_pipeline(_swe_shader)
 
 	_ship_buffer = context.create_storage_buffer(MAX_SHIPS * FLOATS_PER_SHIP * 4)
-	_load_buffer = context.create_storage_buffer(MAX_SHIPS * 16)
 	_cascade_buffer = context.create_storage_buffer(CASCADE_BUFFER_BYTES)
-	intake_buffer = context.create_storage_buffer(INTAKE_BUFFER_BYTES)
-	waterfall_buffer = context.create_storage_buffer(WATERFALL_BUFFER_BYTES)
 	_dummy_feedback = context.create_storage_buffer(16)
 	_dummy_inter_state = context.create_storage_buffer(16)
 	if context.failed:
 		return
-	rd.buffer_clear(intake_buffer.rid, 0, INTAKE_BUFFER_BYTES)
-	rd.buffer_clear(waterfall_buffer.rid, 0, WATERFALL_BUFFER_BYTES)
 
 	var usage := (
 		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
@@ -117,32 +90,22 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 		| RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
 		| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 	)
-	_topo_rid = _create_array_texture(rd, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT, usage)
-	_state_rids[0] = _create_array_texture(rd, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT, usage)
-	_state_rids[1] = _create_array_texture(rd, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT, usage)
-	_aux_rids[0] = _create_array_texture(rd, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage)
-	_aux_rids[1] = _create_array_texture(rd, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage)
-
-	# 1x1 dummy 2D array texture for flat-ocean fallback when no wave cascades are active.
-	var dummy_fmt := RDTextureFormat.new()
-	dummy_fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
-	dummy_fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
-	dummy_fmt.width = 1
-	dummy_fmt.height = 1
-	dummy_fmt.array_layers = 1
-	dummy_fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
-	_dummy_disp_array = rd.texture_create(dummy_fmt, RDTextureView.new())
-
-	if (
-		not _topo_rid.is_valid()
-		or not _state_rids[0].is_valid()
-		or not _state_rids[1].is_valid()
-		or not _aux_rids[0].is_valid()
-		or not _aux_rids[1].is_valid()
-		or not _dummy_disp_array.is_valid()
-	):
-		push_error("GREOceanDeckWater: failed to allocate GPU array textures; deck water is disabled.")
-		context.failed = true
+	_topo_rid = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_2D_ARRAY, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT,
+		Vector3i(GRID_WIDTH, GRID_HEIGHT, 1), usage, MAX_SHIPS)
+	for p in 2:
+		_state_rids[p] = context.create_texture_rid(
+			RenderingDevice.TEXTURE_TYPE_2D_ARRAY, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT,
+			Vector3i(GRID_WIDTH, GRID_HEIGHT, 1), usage, MAX_SHIPS)
+		_aux_rids[p] = context.create_texture_rid(
+			RenderingDevice.TEXTURE_TYPE_2D_ARRAY, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT,
+			Vector3i(GRID_WIDTH, GRID_HEIGHT, 1), usage, MAX_SHIPS)
+	_dummy_disp_array = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_2D_ARRAY, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT,
+		Vector3i(1, 1, 1), RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT, 1)
+	_displacement_sampler = context.create_sampler(
+		GRERenderingContext.linear_sampler_state(RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT))
+	if context.failed:
 		return
 
 	rd.texture_clear(_topo_rid, Color(0, 0, 0, 0), 0, 1, 0, MAX_SHIPS)
@@ -150,27 +113,6 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 		rd.texture_clear(_state_rids[p], Color(0, 0, 0, 0), 0, 1, 0, MAX_SHIPS)
 		rd.texture_clear(_aux_rids[p], Color(0, 0, 0, 0), 0, 1, 0, MAX_SHIPS)
 	rd.texture_clear(_dummy_disp_array, Color(0, 0, 0, 0), 0, 1, 0, 1)
-
-	_displacement_sampler = rd.sampler_create(GRERenderingContext.linear_sampler_state(RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT))
-
-	for p in 2:
-		var u_ships := RDUniform.new()
-		u_ships.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-		u_ships.binding = 0
-		u_ships.add_id(_ship_buffer.rid)
-		var u_topo := RDUniform.new()
-		u_topo.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-		u_topo.binding = 1
-		u_topo.add_id(_topo_rid)
-		var u_state := RDUniform.new()
-		u_state.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-		u_state.binding = 2
-		u_state.add_id(_state_rids[p])
-		var u_loads := RDUniform.new()
-		u_loads.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-		u_loads.binding = 3
-		u_loads.add_id(_load_buffer.rid)
-		_reduce_sets[p] = rd.uniform_set_create([u_ships, u_topo, u_state, u_loads], _reduce_shader, 0)
 
 	topography_texture = Texture2DArrayRD.new()
 	topography_texture.texture_rd_rid = _topo_rid
@@ -204,7 +146,7 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 		mat.set_shader_parameter(&'hull_topography', topography_texture)
 		mat.set_shader_parameter(&'deck_state', state_texture)
 		mat.set_shader_parameter(&'deck_aux', aux_texture)
-		_copy_shared_parameters_from_water(mat, base_water_material)
+		GREOceanSystem.copy_shared_water_parameters(mat, base_water_material)
 		_materials.push_back(mat)
 
 		var mi := MeshInstance3D.new()
@@ -241,57 +183,37 @@ func release() -> void:
 	_mesh_instances.clear()
 	_materials.clear()
 	if context != null:
-		var rd := context.device
-		if rd != null:
-			for set_rid : RID in _swe_set0_cache.values():
-				if set_rid.is_valid() and rd.uniform_set_is_valid(set_rid):
-					rd.free_rid(set_rid)
-			for set_rid : RID in _ocean_set1_cache.values():
-				if set_rid.is_valid() and rd.uniform_set_is_valid(set_rid):
-					rd.free_rid(set_rid)
-			for set_rid in _reduce_sets:
-				if set_rid.is_valid() and rd.uniform_set_is_valid(set_rid):
-					rd.free_rid(set_rid)
-			if _displacement_sampler.is_valid():
-				rd.free_rid(_displacement_sampler)
-			if _dummy_disp_array.is_valid():
-				rd.free_rid(_dummy_disp_array)
-			if _topo_rid.is_valid():
-				rd.free_rid(_topo_rid)
-			for p in 2:
-				if _state_rids[p].is_valid():
-					rd.free_rid(_state_rids[p])
-				if _aux_rids[p].is_valid():
-					rd.free_rid(_aux_rids[p])
+		context.free_uniform_set_cache(_swe_set0_cache)
+		context.free_uniform_set_cache(_ocean_set1_cache)
 		context.free()
 		context = null
-	_swe_set0_cache.clear()
-	_ocean_set1_cache.clear()
+	else:
+		_swe_set0_cache.clear()
+		_ocean_set1_cache.clear()
 
 
 func _notification(what : int) -> void:
 	if what == NOTIFICATION_PREDELETE and context != null:
+		context.free_uniform_set_cache(_swe_set0_cache)
+		context.free_uniform_set_cache(_ocean_set1_cache)
 		context.free()
 		context = null
 
 
-## Exposes shared GPU ship buffer and topography array RIDs for GREOceanFluid3D coupling.
-func get_ship_buffer_rid() -> RID:
-	return _ship_buffer.rid if _ship_buffer != null else RID()
-
-
-func get_topography_rid() -> RID:
-	return _topo_rid
-
-
 ## Clears cached wave displacement uniform sets when GREWaveGenerator rebuilds its maps.
 func clear_wave_uniform_set_cache() -> void:
-	_ocean_set1_cache.clear()
+	if context != null:
+		context.free_uniform_set_cache(_ocean_set1_cache)
+	else:
+		_ocean_set1_cache.clear()
 
 
 ## Clears cached interaction uniform sets when GREOceanInteraction rebuilds its buffers.
 func clear_interaction_uniform_set_cache() -> void:
-	_swe_set0_cache.clear()
+	if context != null:
+		context.free_uniform_set_cache(_swe_set0_cache)
+	else:
+		_swe_set0_cache.clear()
 
 
 ## Assigns render layers to deck water meshes (matches the ocean's water layer so planar
@@ -335,8 +257,8 @@ func update_visuals(time_sec : float, disturbances : Dictionary) -> void:
 		mat.set_shader_parameter(&'deck_time', time_sec)
 
 
-## Steps the SWE simulation for this physics tick, updates 3D hull mask arrays for
-## water.gdshaderinc, and kicks off async deck-load readback for GREBuoyantBody.
+## Steps the SWE simulation for this physics tick and updates 3D hull mask arrays for
+## water.gdshaderinc.
 func step(
 	delta : float,
 	camera : Camera3D,
@@ -348,8 +270,9 @@ func step(
 	water_level : float,
 	drift : Vector3,
 	interaction : GREOceanInteraction,
-	intensity_scale : float
-) -> Dictionary:
+	intensity_scale : float,
+	drain_lifetime : float
+) -> void:
 	assert(context != null and not context.failed, "GREOceanDeckWater.step() requires initialized GPU resources.")
 	_frame_counter += 1
 	var rd := context.device
@@ -477,8 +400,8 @@ func step(
 		max_active_layer = maxi(max_active_layer, si)
 
 		var base := si * FLOATS_PER_SHIP
-		_write_mat4(ship_floats, base, l2w)
-		_write_mat4(ship_floats, base + 16, w2l)
+		GRERenderingContext.write_transform_mat4(ship_floats, base, l2w)
+		GRERenderingContext.write_transform_mat4(ship_floats, base + 16, w2l)
 		_write_vec4(ship_floats, base + 32, Vector4(topo.bounds_min.x, topo.bounds_min.y, topo.cell_size.x, topo.cell_size.y))
 		_write_vec4(ship_floats, base + 36, Vector4(d.draft, topo.hull_bottom_min, 1.0 if topo.self_bailing else 0.0, eff_strength))
 		_write_vec4(ship_floats, base + 40, Vector4(d.linear_velocity.x, d.linear_velocity.y, d.linear_velocity.z, d.center_of_mass_local.y))
@@ -488,7 +411,6 @@ func step(
 		_write_vec4(ship_floats, base + 56, Vector4(d.water_velocity.x, 0.0, d.water_velocity.z, 0.0))
 
 	# Pack contiguous hull-mask arrays indexed by layer 0..max_active_layer so layer index == k.
-	active_ship_layers = max_active_layer + 1 if max_active_layer >= 0 else 0
 	if max_active_layer >= 0:
 		var ship_bytes := ship_floats.to_byte_array()
 		rd.buffer_update(_ship_buffer.rid, 0, ship_bytes.size(), ship_bytes)
@@ -508,7 +430,7 @@ func step(
 				active_height_limits.push_back(Vector2(-1e6, 0.0))
 
 	if max_active_layer < 0 or not any_floodable_deck:
-		return _latest_loads
+		return
 
 	var dispatch_layers := max_active_layer + 1
 
@@ -521,6 +443,7 @@ func step(
 	var inter_origin := interaction._origin if interaction != null and interaction._has_origin else Vector2i.ZERO
 	var inter_size := interaction.map_size if interaction != null and interaction._has_origin else 0
 	var inter_cell := interaction.cell_size if interaction != null else 0.0
+	var drain_rate := (1.0 / maxf(drain_lifetime, 0.25)) if drain_lifetime > 0.0 else 0.0
 
 	var dt_sub := safe_dt / float(SUBSTEPS)
 	@warning_ignore("integer_division")
@@ -545,57 +468,21 @@ func step(
 			inter_size,
 			inter_cell,
 			dispatch_layers,
+			drain_rate,
 		])
 		rd.compute_list_bind_compute_pipeline(cl, _swe_pipeline)
 		rd.compute_list_bind_uniform_set(cl, set0, 0)
 		rd.compute_list_bind_uniform_set(cl, set1, 1)
 		rd.compute_list_set_push_constant(cl, pc, pc.size())
 		rd.compute_list_dispatch(cl, groups_x, groups_y, dispatch_layers)
-		rd.compute_list_add_barrier(cl)
+		if sub < SUBSTEPS - 1:
+			rd.compute_list_add_barrier(cl)
 		_read_parity = write_parity
-
-	# Reduce volume and centre of mass per ship layer for two-way buoyancy feedback.
-	rd.compute_list_bind_compute_pipeline(cl, _reduce_pipeline)
-	rd.compute_list_bind_uniform_set(cl, _reduce_sets[_read_parity], 0)
-	rd.compute_list_dispatch(cl, 1, 1, dispatch_layers)
 	rd.compute_list_end()
 
 	# Swap Texture2DArrayRD wrappers directly to the newest parity (never clear to RID() first).
 	state_texture.texture_rd_rid = _state_rids[_read_parity]
 	aux_texture.texture_rd_rid = _aux_rids[_read_parity]
-
-	# Kick off non-blocking async readback of the 64-byte load buffer when idle.
-	if not _readback_pending:
-		_readback_pending = true
-		_readback_owners.resize(dispatch_layers)
-		for si in dispatch_layers:
-			_readback_owners[si] = int(_slots[si][&'owner_id']) if bool(_slots[si][&'has_deck']) else 0
-		var owners_snapshot := _readback_owners.duplicate()
-		var weak_self : WeakRef = weakref(self)
-		rd.buffer_get_data_async(_load_buffer.rid, func(bytes : PackedByteArray) -> void:
-			var target : GREOceanDeckWater = weak_self.get_ref()
-			if target != null and not target._released:
-				target._on_load_readback(bytes, owners_snapshot)
-		)
-
-	return _latest_loads
-
-
-func _on_load_readback(bytes : PackedByteArray, owners_snapshot : PackedInt64Array) -> void:
-	_readback_pending = false
-	if bytes.size() < owners_snapshot.size() * 16:
-		return
-	var floats := bytes.to_float32_array()
-	var updated := {}
-	for si in owners_snapshot.size():
-		var oid := owners_snapshot[si]
-		if oid == 0:
-			continue
-		var b := si * 4
-		var vol := floats[b]
-		if vol > 1e-3:
-			updated[oid] = Vector4(vol, floats[b + 1], floats[b + 2], floats[b + 3])
-	_latest_loads = updated
 
 
 func _get_swe_set0(read_p : int, write_p : int, feedback_rid : RID, inter_state_rid : RID) -> RID:
@@ -603,47 +490,16 @@ func _get_swe_set0(read_p : int, write_p : int, feedback_rid : RID, inter_state_
 	var existing : RID = _swe_set0_cache.get(key, RID())
 	if existing.is_valid() and context.device.uniform_set_is_valid(existing):
 		return existing
-	var u0 := RDUniform.new()
-	u0.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-	u0.binding = 0
-	u0.add_id(_ship_buffer.rid)
-	var u1 := RDUniform.new()
-	u1.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-	u1.binding = 1
-	u1.add_id(_topo_rid)
-	var u2 := RDUniform.new()
-	u2.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-	u2.binding = 2
-	u2.add_id(_state_rids[read_p])
-	var u3 := RDUniform.new()
-	u3.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-	u3.binding = 3
-	u3.add_id(_state_rids[write_p])
-	var u4 := RDUniform.new()
-	u4.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-	u4.binding = 4
-	u4.add_id(_aux_rids[read_p])
-	var u5 := RDUniform.new()
-	u5.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-	u5.binding = 5
-	u5.add_id(_aux_rids[write_p])
-	var u6 := RDUniform.new()
-	u6.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-	u6.binding = 6
-	u6.add_id(feedback_rid)
-	var u7 := RDUniform.new()
-	u7.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-	u7.binding = 7
-	u7.add_id(inter_state_rid)
-	var u8 := RDUniform.new()
-	u8.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-	u8.binding = 8
-	u8.add_id(intake_buffer.rid)
-	var u9 := RDUniform.new()
-	u9.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-	u9.binding = 9
-	u9.add_id(waterfall_buffer.rid)
-	var created := context.device.uniform_set_create([u0, u1, u2, u3, u4, u5, u6, u7, u8, u9], _swe_shader, 0)
+	var created := context.device.uniform_set_create([
+		GRERenderingContext.buffer_uniform(0, _ship_buffer.rid),
+		GRERenderingContext.image_uniform(1, _topo_rid),
+		GRERenderingContext.image_uniform(2, _state_rids[read_p]),
+		GRERenderingContext.image_uniform(3, _state_rids[write_p]),
+		GRERenderingContext.image_uniform(4, _aux_rids[read_p]),
+		GRERenderingContext.image_uniform(5, _aux_rids[write_p]),
+		GRERenderingContext.buffer_uniform(6, feedback_rid),
+		GRERenderingContext.buffer_uniform(7, inter_state_rid),
+	], _swe_shader, 0)
 	_swe_set0_cache[key] = created
 	return created
 
@@ -655,35 +511,13 @@ func _get_ocean_set1(disp_a_rid : RID, disp_b_rid : RID) -> RID:
 	var existing : RID = _ocean_set1_cache.get(key, RID())
 	if existing.is_valid() and context.device.uniform_set_is_valid(existing):
 		return existing
-	var u0 := RDUniform.new()
-	u0.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-	u0.binding = 0
-	u0.add_id(_cascade_buffer.rid)
-	var u1 := RDUniform.new()
-	u1.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-	u1.binding = 1
-	u1.add_id(_displacement_sampler)
-	u1.add_id(a)
-	var u2 := RDUniform.new()
-	u2.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-	u2.binding = 2
-	u2.add_id(_displacement_sampler)
-	u2.add_id(b)
-	var created := context.device.uniform_set_create([u0, u1, u2], _swe_shader, 1)
+	var created := context.device.uniform_set_create([
+		GRERenderingContext.buffer_uniform(0, _cascade_buffer.rid),
+		GRERenderingContext.sampled_uniform(1, _displacement_sampler, a),
+		GRERenderingContext.sampled_uniform(2, _displacement_sampler, b),
+	], _swe_shader, 1)
 	_ocean_set1_cache[key] = created
 	return created
-
-
-static func _create_array_texture(rd : RenderingDevice, fmt_type : RenderingDevice.DataFormat, usage : int) -> RID:
-	var fmt := RDTextureFormat.new()
-	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
-	fmt.format = fmt_type
-	fmt.width = GRID_WIDTH
-	fmt.height = GRID_HEIGHT
-	fmt.array_layers = MAX_SHIPS
-	fmt.mipmaps = 1
-	fmt.usage_bits = usage
-	return rd.texture_create(fmt, RDTextureView.new())
 
 
 static func _build_subdivided_grid_mesh(nx : int, nz : int) -> ArrayMesh:
@@ -729,41 +563,6 @@ static func _build_subdivided_grid_mesh(nx : int, nz : int) -> ArrayMesh:
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	mesh.custom_aabb = AABB(Vector3(-64.0, -32.0, -64.0), Vector3(128.0, 64.0, 128.0))
 	return mesh
-
-
-static func _copy_shared_parameters_from_water(dst : ShaderMaterial, src : ShaderMaterial) -> void:
-	if src == null:
-		return
-	for prop : StringName in [
-		&'foam_color',
-		&'water_absorption',
-		&'water_scattering',
-		&'water_scattering_anisotropy',
-		&'clear_roughness',
-		&'foam_roughness',
-		&'normal_scale',
-		&'foam_intensity',
-		&'foam_detail',
-		&'foam_detail_tile_size',
-		&'sky_reflection_strength',
-		&'sky_reflection_f0',
-		&'sun_specular_strength',
-	]:
-		var val : Variant = src.get_shader_parameter(prop)
-		if val != null:
-			dst.set_shader_parameter(prop, val)
-
-
-static func _write_mat4(buf : PackedFloat32Array, o : int, xf : Transform3D) -> void:
-	# Column-major GLSL mat4.
-	var bx := xf.basis.x
-	var by := xf.basis.y
-	var bz := xf.basis.z
-	var p := xf.origin
-	buf[o] = bx.x; buf[o + 1] = bx.y; buf[o + 2] = bx.z; buf[o + 3] = 0.0
-	buf[o + 4] = by.x; buf[o + 5] = by.y; buf[o + 6] = by.z; buf[o + 7] = 0.0
-	buf[o + 8] = bz.x; buf[o + 9] = bz.y; buf[o + 10] = bz.z; buf[o + 11] = 0.0
-	buf[o + 12] = p.x; buf[o + 13] = p.y; buf[o + 14] = p.z; buf[o + 15] = 1.0
 
 
 static func _write_vec4(buf : PackedFloat32Array, o : int, v : Vector4) -> void:

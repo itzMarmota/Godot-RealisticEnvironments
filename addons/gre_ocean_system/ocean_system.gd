@@ -333,10 +333,14 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 		_setup_interaction()
 ## Strength of green-water overtopping, deck sloshing and hull slamming wave run-up on
 ## buoyant hulls with concave decks (1 = physical, 0 = off while keeping 3D hull
-## ocean-wave masking active).
+## ocean-wave masking active). Purely visual (no weight applied back onto the hull).
 @export_range(0.0, 4.0, 0.01, "or_greater") var deck_water_intensity := 1.0
-## Strength of 3D overturning bow wave sheets and overboard scupper waterfalls coupled
-## to deck water and hull wave impacts (1 = physical, 0 = off).
+## Characteristic drainage lifetime (s) for water pooled on decks and open bilges
+## (simulates scuppers, plank seepage and bilge drainage). Shorter drains decks faster;
+## 0 disables timed drainage (gunwale/scupper outflow only).
+@export_range(0.0, 60.0, 0.5, "or_greater", "suffix:s") var deck_water_lifetime := 6.0
+## Strength of 3D overturning bow wave sheets and airborne splashes coupled to hull
+## wave impacts (1 = physical, 0 = off). Purely visual.
 @export_range(0.0, 4.0, 0.01, "or_greater") var spray_sheet_intensity := 1.0
 
 @export_group('Quality')
@@ -555,7 +559,7 @@ func _physics_process(delta : float) -> void:
 	var disp_b : RID = _wave_generator.descriptors[&'displacement_map_b'].rid if _wave_generator != null and _has_wave_output else RID()
 	var cascade_count := cascades.size() if _wave_generator != null and _has_wave_output else 0
 	if _deck_water != null:
-		var loads := _deck_water.step(
+		_deck_water.step(
 			delta,
 			camera,
 			disturbances,
@@ -566,9 +570,9 @@ func _physics_process(delta : float) -> void:
 			water_level,
 			drift,
 			_interaction,
-			deck_water_intensity
+			deck_water_intensity,
+			deck_water_lifetime
 		)
-		_surface_queries.set_deck_water_loads(loads)
 		_set_water_shader_parameter(&'hull_mask_count', _deck_water.active_mask_count)
 		if _deck_water.active_mask_count > 0:
 			_set_water_shader_parameter(&'hull_world_to_local', _deck_water.active_world_to_local)
@@ -587,6 +591,7 @@ func _physics_process(delta : float) -> void:
 			cascade_count,
 			water_level,
 			wind_xz,
+			_interaction,
 			spray_sheet_intensity
 		)
 	if _interaction != null:
@@ -618,6 +623,31 @@ func get_water_material() -> ShaderMaterial:
 		if _material.shader in WATER_SHADERS:
 			_material.shader = WATER_SHADERS[shader_quality]
 	return _material
+
+
+## Copies the shared water optics & reflection parameters from the ocean material onto
+## auxiliary water surfaces (GREOceanDeckWater, GREOceanFluid3D) at initialization.
+static func copy_shared_water_parameters(dst : ShaderMaterial, src : ShaderMaterial) -> void:
+	if dst == null or src == null:
+		return
+	for prop : StringName in [
+		&'foam_color',
+		&'water_absorption',
+		&'water_scattering',
+		&'water_scattering_anisotropy',
+		&'clear_roughness',
+		&'foam_roughness',
+		&'normal_scale',
+		&'foam_intensity',
+		&'foam_detail',
+		&'foam_detail_tile_size',
+		&'sky_reflection_strength',
+		&'sky_reflection_f0',
+		&'sun_specular_strength',
+	]:
+		var val : Variant = src.get_shader_parameter(prop)
+		if val != null:
+			dst.set_shader_parameter(prop, val)
 
 
 ## Switches diagnostic debug visualization for the coupled ship-water interaction solvers.

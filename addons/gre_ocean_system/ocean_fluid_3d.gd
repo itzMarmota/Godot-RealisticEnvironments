@@ -8,14 +8,14 @@ class_name GREOceanFluid3D extends RefCounted
 const SHADER_DIR := 'res://addons/gre_ocean_system/shaders/compute/'
 const SURFACE_SHADER := preload('res://addons/gre_ocean_system/shaders/spatial/fluid_surface.gdshader')
 
-const NX := 80
-const NY := 40
-const NZ := 128
-const GRID_CELLS := NX * NY * NZ # 409,600
+const NX := 104
+const NY := 38
+const NZ := 104
+const GRID_CELLS := NX * NY * NZ # 411,008 (exact multiple of 64)
 const MAX_PARTICLES := 131072    # 128K narrow-band + splash particles
 const PARTICLE_BYTES := 80       # 5 vec4s
 const RENDER_ELEM_BYTES := 48    # 3 vec4s
-const SHIP_BUFFER_BYTES := 208   # 2 mat4s (128) + 5 vec4s (80)
+const SHIP_BUFFER_BYTES := 224   # 2 mat4s (128) + 6 vec4s (96)
 const CAMERA_BUFFER_BYTES := 144 # 2 mat4s (128) + 1 vec4 (16)
 const MAX_CASCADES := 8
 const CASCADE_BUFFER_BYTES := MAX_CASCADES * GREOceanSurfaceQueries.FLOATS_PER_CASCADE * 4
@@ -88,7 +88,6 @@ var _released := false
 func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> void:
 	assert(context == null, "GREOceanFluid3D.init_gpu() must only be called once.")
 	context = GRERenderingContext.new(RenderingServer.get_rendering_device())
-	var rd := context.device
 
 	_sdf_shader = context.load_shader(SHADER_DIR + 'hull_sdf_3d.glsl')
 	_mpm_shader = context.load_shader(SHADER_DIR + 'mpm_fluid.glsl')
@@ -96,99 +95,72 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 	_smooth_shader = context.load_shader(SHADER_DIR + 'fluid_smooth.glsl')
 	if context.failed:
 		return
-	_sdf_pipeline = rd.compute_pipeline_create(_sdf_shader)
-	_mpm_pipeline = rd.compute_pipeline_create(_mpm_shader)
-	_splat_pipeline = rd.compute_pipeline_create(_splat_shader)
-	_smooth_pipeline = rd.compute_pipeline_create(_smooth_shader)
-	if not _sdf_pipeline.is_valid() or not _mpm_pipeline.is_valid() or not _splat_pipeline.is_valid() or not _smooth_pipeline.is_valid():
-		context.failed = true
-		return
+	_sdf_pipeline = context.create_compute_pipeline(_sdf_shader)
+	_mpm_pipeline = context.create_compute_pipeline(_mpm_shader)
+	_splat_pipeline = context.create_compute_pipeline(_splat_shader)
+	_smooth_pipeline = context.create_compute_pipeline(_smooth_shader)
 
 	_ship_buffer = context.create_storage_buffer(SHIP_BUFFER_BYTES)
 	_particle_buffer = context.create_storage_buffer(MAX_PARTICLES * PARTICLE_BYTES)
 	_freelist_buffer = context.create_storage_buffer(16 + MAX_PARTICLES * 4)
 	_grid_atomic_buffer = context.create_storage_buffer(GRID_CELLS * 16)
 	_grid_vel_buffer = context.create_storage_buffer(GRID_CELLS * 16)
-	_ocean_col_buffer = context.create_storage_buffer(NX * NZ * 16)
+	_ocean_col_buffer = context.create_storage_buffer(NX * NZ * 32)
 	_render_elem_buffer = context.create_storage_buffer(MAX_PARTICLES * RENDER_ELEM_BYTES)
 	_camera_buffer = context.create_storage_buffer(CAMERA_BUFFER_BYTES)
 	_cascade_buffer = context.create_storage_buffer(CASCADE_BUFFER_BYTES)
 	if context.failed:
 		return
 
-	# Allocate 3D hull SDF baking & sampling volumes (40x28x80).
+	# Allocate 3D hull SDF baking & sampling volumes (40x28x80), owned by context.
 	var sdf_sz := GREHullTopography.SDF3D_SIZE
-	_sdf_occ_rid = _create_3d_texture(rd, sdf_sz, RenderingDevice.DATA_FORMAT_R8_UNORM,
+	_sdf_occ_rid = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_3D, RenderingDevice.DATA_FORMAT_R8_UNORM, sdf_sz,
 		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT)
-	_sdf_ping_rid = _create_3d_texture(rd, sdf_sz, RenderingDevice.DATA_FORMAT_R32G32_SFLOAT,
+	_sdf_ping_rid = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_3D, RenderingDevice.DATA_FORMAT_R32G32_SFLOAT, sdf_sz,
 		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT)
-	_sdf_pong_rid = _create_3d_texture(rd, sdf_sz, RenderingDevice.DATA_FORMAT_R32G32_SFLOAT,
+	_sdf_pong_rid = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_3D, RenderingDevice.DATA_FORMAT_R32G32_SFLOAT, sdf_sz,
 		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT)
-	_sdf_3d_rid = _create_3d_texture(rd, sdf_sz, RenderingDevice.DATA_FORMAT_R16_SFLOAT,
+	_sdf_3d_rid = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_3D, RenderingDevice.DATA_FORMAT_R16_SFLOAT, sdf_sz,
 		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT)
 
-	var dummy_arr_fmt := RDTextureFormat.new()
-	dummy_arr_fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
-	dummy_arr_fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
-	dummy_arr_fmt.width = 1
-	dummy_arr_fmt.height = 1
-	dummy_arr_fmt.array_layers = 1
-	dummy_arr_fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
-	_dummy_disp_array = rd.texture_create(dummy_arr_fmt, RDTextureView.new())
-
-	var dummy_2d_fmt := RDTextureFormat.new()
-	dummy_2d_fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D
-	dummy_2d_fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
-	dummy_2d_fmt.width = 2
-	dummy_2d_fmt.height = 2
-	dummy_2d_fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
-	_dummy_src_img = rd.texture_create(dummy_2d_fmt, RDTextureView.new())
-
-	if (
-		not _sdf_occ_rid.is_valid() or not _sdf_ping_rid.is_valid()
-		or not _sdf_pong_rid.is_valid() or not _sdf_3d_rid.is_valid()
-		or not _dummy_disp_array.is_valid() or not _dummy_src_img.is_valid()
-	):
-		push_error("GREOceanFluid3D: failed to allocate 3D SDF or fallback GPU textures; 3D fluid is disabled.")
-		context.failed = true
+	_dummy_disp_array = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_2D_ARRAY, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, Vector3i(1, 1, 1),
+		RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT, 1)
+	_dummy_src_img = context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_2D, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, Vector3i(2, 2, 1),
+		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT)
+	_displacement_sampler = context.create_sampler(
+		GRERenderingContext.linear_sampler_state(RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT))
+	_sdf_sampler = context.create_sampler(
+		GRERenderingContext.linear_sampler_state(RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE))
+	if context.failed:
 		return
 
-	var disp_sampler_state := RDSamplerState.new()
-	disp_sampler_state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
-	disp_sampler_state.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
-	disp_sampler_state.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
-	disp_sampler_state.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
-	_displacement_sampler = rd.sampler_create(disp_sampler_state)
-
-	var sdf_sampler_state := RDSamplerState.new()
-	sdf_sampler_state.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
-	sdf_sampler_state.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
-	sdf_sampler_state.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
-	sdf_sampler_state.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
-	sdf_sampler_state.repeat_w = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
-	_sdf_sampler = rd.sampler_create(sdf_sampler_state)
-
-	# Build fixed uniform sets for 3D SDF EDT and MPM solver (set 0).
-	_sdf_set0 = rd.uniform_set_create([
+	# Build fixed uniform sets owned by context for 3D SDF EDT and MPM solver (set 0).
+	_sdf_set0 = context.create_uniform_set([
 		GRERenderingContext.image_uniform(0, _sdf_pong_rid),
 		GRERenderingContext.image_uniform(1, _sdf_ping_rid),
 		GRERenderingContext.image_uniform(2, _sdf_occ_rid),
 		GRERenderingContext.image_uniform(3, _sdf_3d_rid),
 	], _sdf_shader, 0)
-	_sdf_set1 = rd.uniform_set_create([
+	_sdf_set1 = context.create_uniform_set([
 		GRERenderingContext.image_uniform(0, _sdf_ping_rid),
 		GRERenderingContext.image_uniform(1, _sdf_pong_rid),
 		GRERenderingContext.image_uniform(2, _sdf_occ_rid),
 		GRERenderingContext.image_uniform(3, _sdf_3d_rid),
 	], _sdf_shader, 0)
-	_sdf_set2 = rd.uniform_set_create([
+	_sdf_set2 = context.create_uniform_set([
 		GRERenderingContext.image_uniform(0, _sdf_pong_rid),
 		GRERenderingContext.image_uniform(1, _sdf_ping_rid),
 		GRERenderingContext.image_uniform(2, _sdf_occ_rid),
 		GRERenderingContext.image_uniform(3, _sdf_3d_rid),
 	], _sdf_shader, 0)
 
-	_mpm_set0 = rd.uniform_set_create([
+	_mpm_set0 = context.create_uniform_set([
 		GRERenderingContext.buffer_uniform(0, _ship_buffer.rid),
 		GRERenderingContext.buffer_uniform(1, _particle_buffer.rid),
 		GRERenderingContext.buffer_uniform(2, _freelist_buffer.rid),
@@ -198,6 +170,8 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 		GRERenderingContext.buffer_uniform(6, _render_elem_buffer.rid),
 		GRERenderingContext.sampled_uniform(7, _sdf_sampler, _sdf_3d_rid),
 	], _mpm_shader, 0)
+	if context.failed:
+		return
 
 	_reset_particle_pool()
 
@@ -210,7 +184,7 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial) -> voi
 	_material.shader = SURFACE_SHADER
 	_material.render_priority = RENDER_PRIORITY
 	_material.set_shader_parameter(&'fluid_surface_map', surface_texture)
-	_copy_shared_parameters_from_water(_material, base_water_material)
+	GREOceanSystem.copy_shared_water_parameters(_material, base_water_material)
 
 	var quad := QuadMesh.new()
 	quad.size = Vector2(2.0, 2.0)
@@ -230,43 +204,20 @@ func release() -> void:
 	if _released:
 		return
 	_released = true
-	if is_instance_valid(_quad_instance):
-		_quad_instance.queue_free()
-	_quad_instance = null
-	_material = null
 	if surface_texture != null:
 		surface_texture.texture_rd_rid = RID()
-	if context == null or context.device == null:
+	if is_instance_valid(_quad_instance):
+		_quad_instance.material_override = null
+		if _quad_instance.get_parent() != null:
+			_quad_instance.get_parent().remove_child(_quad_instance)
+		_quad_instance.free()
+	_quad_instance = null
+	_material = null
+	if context == null:
 		return
-	var rd := context.device
-	_free_surface_buffers(rd)
-	for s in [_sdf_set0, _sdf_set1, _sdf_set2, _mpm_set0]:
-		if s.is_valid() and rd.uniform_set_is_valid(s):
-			rd.free_rid(s)
-	for s_val in _mpm_set1_cache.values():
-		var s_rid : RID = s_val
-		if s_rid.is_valid() and rd.uniform_set_is_valid(s_rid):
-			rd.free_rid(s_rid)
-	_mpm_set1_cache.clear()
-	for r in [
-		_sdf_pipeline, _mpm_pipeline, _splat_pipeline, _smooth_pipeline,
-		_sdf_occ_rid, _sdf_ping_rid, _sdf_pong_rid, _sdf_3d_rid,
-		_dummy_disp_array, _dummy_src_img, _displacement_sampler, _sdf_sampler,
-	]:
-		if r.is_valid():
-			rd.free_rid(r)
-	_sdf_pipeline = RID()
-	_mpm_pipeline = RID()
-	_splat_pipeline = RID()
-	_smooth_pipeline = RID()
-	_sdf_occ_rid = RID()
-	_sdf_ping_rid = RID()
-	_sdf_pong_rid = RID()
-	_sdf_3d_rid = RID()
-	_dummy_disp_array = RID()
-	_dummy_src_img = RID()
-	_displacement_sampler = RID()
-	_sdf_sampler = RID()
+	if context.device != null:
+		_free_surface_buffers(context.device)
+	context.free_uniform_set_cache(_mpm_set1_cache)
 	context.free()
 	context = null
 
@@ -275,6 +226,9 @@ func _notification(what : int) -> void:
 	if what == NOTIFICATION_PREDELETE and not _released:
 		_released = true
 		if context != null:
+			if context.device != null:
+				_free_surface_buffers(context.device)
+			context.free_uniform_set_cache(_mpm_set1_cache)
 			context.free()
 			context = null
 
@@ -294,6 +248,21 @@ func set_screen_space_reflections(enabled : bool) -> void:
 		_material.set_shader_parameter(&'screen_space_reflections_enabled', enabled)
 
 
+func clear_wave_uniform_set_cache() -> void:
+	_clear_mpm_set1_cache()
+
+
+func clear_interaction_uniform_set_cache() -> void:
+	_clear_mpm_set1_cache()
+
+
+func _clear_mpm_set1_cache() -> void:
+	if context != null:
+		context.free_uniform_set_cache(_mpm_set1_cache)
+	else:
+		_mpm_set1_cache.clear()
+
+
 ## Steps the local Narrow-Band GPU MLS-MPM 3D fluid solver around the closest active ship.
 func step_physics(
 	dt : float,
@@ -306,6 +275,7 @@ func step_physics(
 	cascade_count : int,
 	water_level : float,
 	wind_vel_xz : Vector2,
+	interaction : GREOceanInteraction,
 	intensity_scale : float
 ) -> void:
 	if context == null or context.failed or not _mpm_pipeline.is_valid():
@@ -344,11 +314,13 @@ func step_physics(
 	if cascade_count > 0 and not cascade_data.is_empty():
 		rd.buffer_update(_cascade_buffer.rid, 0, mini(cascade_data.size(), CASCADE_BUFFER_BYTES), cascade_data)
 
-	# Upload coupled ship rigid-body transform, 3D SDF bounds and 6-DOF velocities.
+	# Upload coupled ship rigid-body transform, 3D SDF bounds, 6-DOF velocities & interaction window.
+	var inter_win := interaction.get_window() if interaction != null else Vector4(0.0, 0.0, 1.0, 0.0)
+	var inter_map_rid := interaction.map.rid if (interaction != null and interaction.map != null) else RID()
 	var ship_floats := PackedFloat32Array()
-	ship_floats.resize(52) # 2*16 + 5*4 = 52 floats = 208 bytes
-	_write_transform_mat4(ship_floats, 0, ship_xf.affine_inverse())
-	_write_transform_mat4(ship_floats, 16, ship_xf)
+	ship_floats.resize(56) # 2*16 + 6*4 = 56 floats = 224 bytes
+	GRERenderingContext.write_transform_mat4(ship_floats, 0, ship_xf.affine_inverse())
+	GRERenderingContext.write_transform_mat4(ship_floats, 16, ship_xf)
 	var hull_len := maxf(topo.sdf3d_span.x, topo.sdf3d_span.z)
 	ship_floats[32] = topo.sdf3d_min.x
 	ship_floats[33] = topo.sdf3d_min.y
@@ -370,14 +342,19 @@ func step_physics(
 	ship_floats[49] = com_world.y
 	ship_floats[50] = com_world.z
 	ship_floats[51] = intensity_scale
+	ship_floats[52] = inter_win.x
+	ship_floats[53] = inter_win.y
+	ship_floats[54] = inter_win.z
+	ship_floats[55] = inter_win.w if inter_map_rid.is_valid() else 0.0
 	var sbytes := ship_floats.to_byte_array()
 	rd.buffer_update(_ship_buffer.rid, 0, sbytes.size(), sbytes)
 
 	# Clear per-tick seeded_count counter (offset 4 bytes in FreeListBuffer).
 	rd.buffer_clear(_freelist_buffer.rid, 4, 4)
 
-	# World-aligned sliding grid centered horizontally on the ship (zero resampling dissipation).
-	var dx := clampf(hull_len / 72.0, 0.14, 0.28)
+	# World-aligned square sliding grid centered horizontally on the ship (360-degree heading
+	# clearance with zero resampling dissipation).
+	var dx := clampf(hull_len / 64.0, 0.14, 0.30)
 	var inv_dx := 1.0 / dx
 	var origin_x := floorf((ship_pos.x - 0.5 * float(NX) * dx) * inv_dx) * dx
 	var origin_y := floorf((water_level - 0.42 * float(NY) * dx) * inv_dx) * dx
@@ -386,11 +363,12 @@ func step_physics(
 	var safe_dt := clampf(dt, 1.0 / 240.0, 1.0 / 30.0)
 	var sub_dt := safe_dt / float(SUBSTEPS)
 	var gravity_mag := float(ProjectSettings.get_setting('physics/3d/default_gravity', 9.8))
-	var seed_budget := 20480 if _warmup_frames < 14 else 4096
+	var is_warmup := _warmup_frames < 14
+	var seed_budget := 20480 if is_warmup else 4096
 	_warmup_frames += 1
 	_frame_index += 1
 
-	var set1 := _get_mpm_set1(disp_a_rid, disp_b_rid)
+	var set1 := _get_mpm_set1(disp_a_rid, disp_b_rid, inter_map_rid)
 	@warning_ignore("integer_division")
 	var grid_groups := GRID_CELLS / 64
 	@warning_ignore("integer_division")
@@ -402,34 +380,34 @@ func step_physics(
 	rd.compute_list_bind_uniform_set(cl, set1, 1)
 
 	for step_i in SUBSTEPS:
-		var is_last := 1 if step_i == SUBSTEPS - 1 else 0
+		var step_flags := (1 if step_i == SUBSTEPS - 1 else 0) | (2 if is_warmup else 0) | (4 if step_i == 0 else 0)
 
 		# Pass 0: Clear grid + cache ocean column heights/velocities.
-		var pc0 := _pack_mpm_push_constant(0, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, is_last, time_sec, gravity_mag, seed_budget, _frame_index)
+		var pc0 := _pack_mpm_push_constant(0, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, step_flags, time_sec, gravity_mag, seed_budget, _frame_index)
 		rd.compute_list_set_push_constant(cl, pc0, pc0.size())
 		rd.compute_list_dispatch(cl, grid_groups, 1, 1)
 		rd.compute_list_add_barrier(cl)
 
 		# Pass 1: P2G Mass.
-		var pc1 := _pack_mpm_push_constant(1, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, is_last, time_sec, gravity_mag, seed_budget, _frame_index)
+		var pc1 := _pack_mpm_push_constant(1, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, step_flags, time_sec, gravity_mag, seed_budget, _frame_index)
 		rd.compute_list_set_push_constant(cl, pc1, pc1.size())
 		rd.compute_list_dispatch(cl, particle_groups, 1, 1)
 		rd.compute_list_add_barrier(cl)
 
 		# Pass 2: P2G Momentum + Tait Liquid Pressure.
-		var pc2 := _pack_mpm_push_constant(2, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, is_last, time_sec, gravity_mag, seed_budget, _frame_index)
+		var pc2 := _pack_mpm_push_constant(2, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, step_flags, time_sec, gravity_mag, seed_budget, _frame_index)
 		rd.compute_list_set_push_constant(cl, pc2, pc2.size())
 		rd.compute_list_dispatch(cl, particle_groups, 1, 1)
 		rd.compute_list_add_barrier(cl)
 
 		# Pass 3: Grid Update + Ocean Boundary + 3D Hull SDF Coupling + Narrow-Band Seeding.
-		var pc3 := _pack_mpm_push_constant(3, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, is_last, time_sec, gravity_mag, seed_budget, _frame_index)
+		var pc3 := _pack_mpm_push_constant(3, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, step_flags, time_sec, gravity_mag, seed_budget, _frame_index)
 		rd.compute_list_set_push_constant(cl, pc3, pc3.size())
 		rd.compute_list_dispatch(cl, grid_groups, 1, 1)
 		rd.compute_list_add_barrier(cl)
 
 		# Pass 4: G2P + Advect + Hull Anti-Penetration + Anisotropic Render Output.
-		var pc4 := _pack_mpm_push_constant(4, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, is_last, time_sec, gravity_mag, seed_budget, _frame_index)
+		var pc4 := _pack_mpm_push_constant(4, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level, wind_vel_xz, step_flags, time_sec, gravity_mag, seed_budget, _frame_index)
 		rd.compute_list_set_push_constant(cl, pc4, pc4.size())
 		rd.compute_list_dispatch(cl, particle_groups, 1, 1)
 		if step_i < SUBSTEPS - 1:
@@ -461,8 +439,8 @@ func render_surface(camera : Camera3D, viewport_size : Vector2i, time_sec : floa
 
 	var cam_floats := PackedFloat32Array()
 	cam_floats.resize(36)
-	_write_transform_mat4(cam_floats, 0, w2v)
-	_write_projection_mat4(cam_floats, 16, proj)
+	GRERenderingContext.write_transform_mat4(cam_floats, 0, w2v)
+	GRERenderingContext.write_projection_mat4(cam_floats, 16, proj)
 	cam_floats[32] = float(_surf_size.x)
 	cam_floats[33] = float(_surf_size.y)
 	cam_floats[34] = camera.near
@@ -680,10 +658,11 @@ func _free_surface_buffers(rd : RenderingDevice) -> void:
 	_surf_img_rid = RID()
 
 
-func _get_mpm_set1(disp_a_rid : RID, disp_b_rid : RID) -> RID:
+func _get_mpm_set1(disp_a_rid : RID, disp_b_rid : RID, inter_map_rid : RID) -> RID:
 	var a := disp_a_rid if disp_a_rid.is_valid() else _dummy_disp_array
 	var b := disp_b_rid if disp_b_rid.is_valid() else _dummy_disp_array
-	var key := Vector2i(int(a.get_id() & 0x7fffffff), int(b.get_id() & 0x7fffffff))
+	var im := inter_map_rid if inter_map_rid.is_valid() else _dummy_src_img
+	var key := Vector3i(int(a.get_id() & 0x7fffffff), int(b.get_id() & 0x7fffffff), int(im.get_id() & 0x7fffffff))
 	var existing : RID = _mpm_set1_cache.get(key, RID())
 	if existing.is_valid() and context.device.uniform_set_is_valid(existing):
 		return existing
@@ -691,21 +670,10 @@ func _get_mpm_set1(disp_a_rid : RID, disp_b_rid : RID) -> RID:
 		GRERenderingContext.buffer_uniform(0, _cascade_buffer.rid),
 		GRERenderingContext.sampled_uniform(1, _displacement_sampler, a),
 		GRERenderingContext.sampled_uniform(2, _displacement_sampler, b),
+		GRERenderingContext.sampled_uniform(3, _displacement_sampler, im),
 	], _mpm_shader, 1)
 	_mpm_set1_cache[key] = created
 	return created
-
-
-static func _create_3d_texture(rd : RenderingDevice, sz : Vector3i, fmt_enum : RenderingDevice.DataFormat, usage : int) -> RID:
-	var fmt := RDTextureFormat.new()
-	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_3D
-	fmt.format = fmt_enum
-	fmt.width = sz.x
-	fmt.height = sz.y
-	fmt.depth = sz.z
-	fmt.mipmaps = 1
-	fmt.usage_bits = usage
-	return rd.texture_create(fmt, RDTextureView.new())
 
 
 static func _pack_mpm_push_constant(
@@ -743,44 +711,3 @@ static func _pack_mpm_push_constant(
 		seed_budget,
 		frame_index,
 	])
-
-
-static func _copy_shared_parameters_from_water(dst : ShaderMaterial, src : ShaderMaterial) -> void:
-	if src == null:
-		return
-	for prop : StringName in [
-		&'foam_color',
-		&'water_absorption',
-		&'water_scattering',
-		&'water_scattering_anisotropy',
-		&'clear_roughness',
-		&'foam_roughness',
-		&'normal_scale',
-		&'foam_intensity',
-		&'foam_detail',
-		&'foam_detail_tile_size',
-		&'sky_reflection_strength',
-		&'sky_reflection_f0',
-		&'sun_specular_strength',
-	]:
-		var val : Variant = src.get_shader_parameter(prop)
-		if val != null:
-			dst.set_shader_parameter(prop, val)
-
-
-static func _write_transform_mat4(buf : PackedFloat32Array, o : int, xf : Transform3D) -> void:
-	var bx := xf.basis.x
-	var by := xf.basis.y
-	var bz := xf.basis.z
-	var p := xf.origin
-	buf[o] = bx.x; buf[o + 1] = bx.y; buf[o + 2] = bx.z; buf[o + 3] = 0.0
-	buf[o + 4] = by.x; buf[o + 5] = by.y; buf[o + 6] = by.z; buf[o + 7] = 0.0
-	buf[o + 8] = bz.x; buf[o + 9] = bz.y; buf[o + 10] = bz.z; buf[o + 11] = 0.0
-	buf[o + 12] = p.x; buf[o + 13] = p.y; buf[o + 14] = p.z; buf[o + 15] = 1.0
-
-
-static func _write_projection_mat4(buf : PackedFloat32Array, o : int, proj : Projection) -> void:
-	buf[o] = proj.x.x; buf[o + 1] = proj.x.y; buf[o + 2] = proj.x.z; buf[o + 3] = proj.x.w
-	buf[o + 4] = proj.y.x; buf[o + 5] = proj.y.y; buf[o + 6] = proj.y.z; buf[o + 7] = proj.y.w
-	buf[o + 8] = proj.z.x; buf[o + 9] = proj.z.y; buf[o + 10] = proj.z.z; buf[o + 11] = proj.z.w
-	buf[o + 12] = proj.w.x; buf[o + 13] = proj.w.y; buf[o + 14] = proj.w.z; buf[o + 15] = proj.w.w
