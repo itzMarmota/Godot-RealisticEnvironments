@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bicqbmfwmr054"
+path="res://.godot/imported/fluid_smooth.glsl-9b945bb68663cc0f60077bb5e8484faf.res"
+
+[deps]
+
+source_file="res://addons/gre_ocean_system/shaders/compute/fluid_smooth.glsl"
+dest_files=["res://.godot/imported/fluid_smooth.glsl-9b945bb68663cc0f60077bb5e8484faf.res"]
+
+[params]
+

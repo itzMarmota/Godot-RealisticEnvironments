@@ -25,6 +25,10 @@ layout(std430, set = 0, binding = 1) restrict readonly buffer HullBuffer {
 	InteractionHull hulls[];
 };
 
+layout(std430, set = 0, binding = 2) restrict buffer FeedbackBuffer {
+	int feedback[]; // [2*index] = foam_x1024, [2*index + 1] = impulse_x1024
+};
+
 layout(push_constant) restrict readonly uniform PushConstants {
 	int origin_x;          // the window's first cell
 	int origin_z;
@@ -52,6 +56,10 @@ void main() {
 	for (uint i = 0u; i < hull_count; ++i) {
 		InteractionHull hull = hulls[i];
 		state.x += interaction_hull_depth(hull.pose, hull.shape, p, 1.0) - interaction_hull_depth(hull.previous_pose, hull.previous_shape, p, 1.0);
+	}
+	int impulse_fixed = atomicExchange(feedback[index * 2u + 1u], 0);
+	if (impulse_fixed != 0) {
+		state.y += clamp(float(impulse_fixed) / 1024.0, -4.0, 4.0);
 	}
 
 	vec2 inside = vec2(cell - origin) + 0.5;

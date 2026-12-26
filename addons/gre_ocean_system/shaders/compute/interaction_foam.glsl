@@ -37,6 +37,10 @@ layout(std430, set = 0, binding = 2) restrict buffer FoamBuffer {
 // (coverage, 0, 0, 0), mip 0.
 layout(rgba16f, set = 0, binding = 3) restrict writeonly uniform image2D foam_map;
 
+layout(std430, set = 0, binding = 4) restrict buffer FeedbackBuffer {
+	int feedback[]; // [2*index] = foam_x1024, [2*index + 1] = impulse_x1024
+};
+
 layout(push_constant) restrict readonly uniform PushConstants {
 	int origin_x;          // the window's first cell
 	int origin_z;
@@ -94,6 +98,10 @@ void main() {
 	coverage += max(crest_max_coverage - coverage, 0.0) * min(rate * delta, 1.0);
 
 	uint index = uint(texel.y * map_size + texel.x);
+	int foam_fixed = atomicExchange(feedback[index * 2u], 0);
+	if (foam_fixed > 0) {
+		coverage = clamp(coverage + float(foam_fixed) / 1024.0, 0.0, 0.85);
+	}
 	foam[uint(1 - read_half) * count + index] = coverage;
 	imageStore(foam_map, texel, vec4(coverage, 0.0, 0.0, 0.0));
 }

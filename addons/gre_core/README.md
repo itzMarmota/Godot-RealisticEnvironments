@@ -15,7 +15,8 @@ together, the contract between them lives here:
 | --- | --- |
 | `GREWaterSurface` | The water contract. A water simulation (`GREOceanSystem`) registers one per `World3D`; anything that samples the water finds it with `GREWaterSurface.find(node)`. It also gives the surface drift (`get_surface_drift()`), the water's mean flow downwind that carries foam and floating things. |
 | `GREWaterSurfaceQueryResult`, `GREWaterSurfaceSample` | The answer to a water query: per point, the surface height, normal, displacement and water velocity. |
-| `GREWaterDisturbance` | A hull in the water, as `GREWaterSurface.submit_disturbance()` takes it: footprint, depth and the water's velocity under it. The water draws the waves its motion makes. |
+| `GREWaterDisturbance` | A hull in the water, as `GREWaterSurface.submit_disturbance()` takes it: footprint, depth, kinematics, baked `GREHullTopography`, and the water's velocity under it. The water draws the waves its motion makes, masks ocean waves inside its 3D cavity, simulates deck green-water overtopping, and couples it to the local 3D MLS-MPM fluid solver. |
+| `GREHullTopography` | Ship-local 2.5D hull/deck bathymetry (with a smooth 2D Euclidean SDF inside mask) plus a `40×28×80` 3D solid hull occupancy volume baked automatically from visual meshes (fallback: collision shapes) for 3D hull wave masking, deck shallow-water sloshing, and GPU 3D hull SDF fluid collisions. |
 | `GREWaterMask` | Keeps the water out of an open hull: an invisible lid that marks the stencil buffer, and the water does not draw there. |
 | `GREWindSource` | Reads any wind provider (a `GREWindSystem` or a node of your own) by its methods or properties. |
 | `GREProjectSetup` | Lets the addons' plugins add missing project settings (global shader uniforms, input actions) without changing existing ones. |

@@ -1,0 +1,46 @@
+[gd_scene format=3 uid="uid://d4m7r9k2x5p8n"]
+
+[ext_resource type="Script" uid="uid://c7x8k2q4m9v2b" path="res://demo/ship_water_debug.gd" id="1_debug"]
+[ext_resource type="PackedScene" uid="uid://ckdc57htjsaad" path="res://addons/gre_sky_system/sky_system.tscn" id="2_sky"]
+[ext_resource type="PackedScene" uid="uid://lsh7kr3nyl2t" path="res://addons/gre_ocean_system/ocean_system.tscn" id="3_water"]
+[ext_resource type="Script" uid="uid://btyuqnmfuyrr6" path="res://addons/gre_wind_system/wind_system.gd" id="4_wind"]
+[ext_resource type="PackedScene" uid="uid://bm4bg7uoyr0xy" path="res://systems/debug/ocean_debug_panel.tscn" id="5_panel"]
+[ext_resource type="Script" uid="uid://chrxdfdli1lpb" path="res://addons/gre_exposure_system/exposure_controller.gd" id="6_exposure"]
+
+[node name="ShipWaterDebug" type="Node3D"]
+script = ExtResource("1_debug")
+
+[node name="SkySystem" parent="." instance=ExtResource("2_sky")]
+time_of_day = 0.344
+cycle_enabled = false
+cycle_duration_seconds = 120.0
+radiance_sun_disk_strength = 0.24
+radiance_sun_halo_strength = 0.28
+cloud_wind_source_path = NodePath("../WindSystem")
+
+[node name="ExposureController" type="Node" parent="."]
+process_priority = -10
+script = ExtResource("6_exposure")
+light_source_path = NodePath("../SkySystem")
+target_path = NodePath("../SkySystem/WorldEnvironment")
+
+[node name="WindSystem" type="Node" parent="."]
+script = ExtResource("4_wind")
+wind_speed = 15.0
+wind_direction = 180.0
+
+[node name="Water" parent="." instance=ExtResource("3_water")]
+gi_mode = 0
+foam_intensity = 0.0
+wind_source_path = NodePath("../WindSystem")
+sky_source_path = NodePath("../SkySystem")
+
+[node name="ShipAnchor" type="Node3D" parent="."]
+
+[node name="Camera3D" type="Camera3D" parent="."]
+current = true
+fov = 60.0
+far = 60000.0
+
+[node name="OceanDebugPanel" parent="." instance=ExtResource("5_panel")]
+visible = false

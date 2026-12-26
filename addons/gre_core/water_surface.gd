@@ -97,3 +97,9 @@ func point_depth(query_owner : Object, point : Vector3) -> float:
 
 ## Forgets disturbance_owner's hull. Call from the owner's _exit_tree.
 @abstract func release_disturbance(disturbance_owner : Object) -> void
+
+## Water currently held on disturbance_owner's deck or open bilge: x = volume (m^3),
+## yzw = volume-weighted centre of mass in the body's local space (m). Zero when dry
+## or unsupported.
+func get_deck_water_load(_disturbance_owner : Object) -> Vector4:
+	return Vector4.ZERO

@@ -66,6 +66,9 @@ var foam_map : GRERenderingContext.Descriptor
 ## The FFT buffer: an input half, then the output half holding the state after the last
 ## step, h + i dh/dt per texel (texel c mod map_size holds cell c, as the map).
 var state_buffer : GRERenderingContext.Descriptor
+## Fixed-point (x1024) per-texel deposits from overboard deck drainage and splash re-entry:
+## [2*i] = foam coverage deposit, [2*i + 1] = signed vertical impulse deposit.
+var feedback_buffer : GRERenderingContext.Descriptor
 var _pipelines := {}
 var _hull_buffer : GRERenderingContext.Descriptor
 var _mip_steps : Array[Vector2i] = []
@@ -118,6 +121,8 @@ func init_gpu(size : int, cell : float) -> void:
 	_hull_buffer = context.create_storage_buffer(MAX_DISTURBANCES * FLOATS_PER_HULL * 4)
 	# Two halves: last step's foam and this step's (zeroed: no foam to start with).
 	var foam_buffer := context.create_storage_buffer(map_size * map_size * 2 * 4)
+	# Two uints/ints per texel: [foam_x1024, signed_impulse_x1024].
+	feedback_buffer = context.create_storage_buffer(map_size * map_size * 2 * 4)
 	var usage := RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 	map = context.create_texture(Vector2i(map_size, map_size), RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage, 0, [], mip_count)
 	foam_map = context.create_texture(Vector2i(map_size, map_size), RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage, 0, [], mip_count)
@@ -149,10 +154,10 @@ func init_gpu(size : int, cell : float) -> void:
 	_pipelines[&'butterfly'] = context.create_pipeline([butterfly_groups, stages, 1], [context.create_descriptor_set([butterfly_factors], butterfly_shader, 0)], butterfly_shader)
 	_pipelines[&'fft'] = context.create_pipeline([1, map_size, 1], [fft_set], fft_shader)
 	_pipelines[&'transpose'] = context.create_pipeline([groups_32, groups_32, 1], [context.create_descriptor_set([fft_buffer], transpose_shader, 0)], transpose_shader)
-	_pipelines[&'source'] = context.create_pipeline([groups_16, groups_16, 1], [context.create_descriptor_set([fft_buffer, _hull_buffer], source_shader, 0)], source_shader)
+	_pipelines[&'source'] = context.create_pipeline([groups_16, groups_16, 1], [context.create_descriptor_set([fft_buffer, _hull_buffer, feedback_buffer], source_shader, 0)], source_shader)
 	_pipelines[&'evolve'] = context.create_pipeline([groups_16, groups_16, 1], [context.create_descriptor_set([fft_buffer], evolve_shader, 0)], evolve_shader)
 	_pipelines[&'output'] = context.create_pipeline([groups_16, groups_16, 1], [context.create_descriptor_set([fft_buffer, _hull_buffer, views[0]], output_shader, 0)], output_shader)
-	_pipelines[&'foam'] = context.create_pipeline([groups_16, groups_16, 1], [context.create_descriptor_set([fft_buffer, _hull_buffer, foam_buffer, foam_views[0]], foam_shader, 0)], foam_shader)
+	_pipelines[&'foam'] = context.create_pipeline([groups_16, groups_16, 1], [context.create_descriptor_set([fft_buffer, _hull_buffer, foam_buffer, foam_views[0], feedback_buffer], foam_shader, 0)], foam_shader)
 	var mip_pipelines : Array[Callable] = []
 	for mip_step in _mip_steps:
 		var groups := ceili((map_size >> (mip_step.x + 1)) / 16.0)

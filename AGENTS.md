@@ -19,15 +19,14 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
   `sea_level` ≠ `water_level`, camera far planes short of the horizon, missing
   input actions. Runtime-only nodes are `@tool` and
   return early from `_ready` in the editor with processing off.
-- `docs/*-plan.md` are completed design records (their *Deferred verification*
-  lists are still open).
 
 ## API conventions (frozen with 0.1)
 - Public API = exported properties, signals, constants, enums and methods
   without a leading `_`, each with a `##` doc comment. Everything else is
   internal: `_` members, and the helper classes (`GREWaveGenerator`,
   `GREWaveCascadeState`, `GREOceanLodGrid`, `GREOceanSurfaceQueries`,
-  `GREAtmosphereRenderer`, `GRECloudRenderer`, the compositor effects). Don't expose runtime state as public vars.
+  `GREOceanDeckWater`, `GREOceanFluid3D`, `GREAtmosphereRenderer`,
+  `GRECloudRenderer`, the compositor effects). Don't expose runtime state as public vars.
 - Resources (`GREWaveSpectrum`, `GREWaveCascade`, `GRECloudPreset`) hold
   settings only, never simulation state, so one can be shared.
 - Another system is referenced by a `*_source_path` / `*_path` NodePath; an
@@ -43,9 +42,11 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
 
 ## Project basics
 - Godot 4.8, Forward+. Main scene `res://demo/main.tscn`. No package manager,
-  CI, formatter or tests. Verify by running `demo/main.tscn` (or
-  `demo/ocean_optics_debug.tscn` for shading). Headless/Compatibility runs have
-  no `RenderingDevice`: they catch GDScript errors, not ocean regressions.
+  CI, formatter or tests. Verify by running `demo/main.tscn`,
+  `demo/ship_water_debug.tscn` (minimal ship-water interaction & underlying
+  simulation debug views) or `demo/ocean_optics_debug.tscn` (shading).
+  Headless/Compatibility runs have no `RenderingDevice`: they catch GDScript
+  errors, not ocean regressions.
 - Keep every script warning-free (warnings are on for addons too): rename
   locals that shadow members (`basis`, `position`, `scale`, `owner`, ...), mark
   intended integer division with `@warning_ignore("integer_division")`, type
@@ -86,9 +87,9 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
   (`demo/rowboat_water_mask.tres`, `examples/assets/simple_hull_water_mask.tres`):
   redo it after changing the hull model.
 - `boat.tscn`'s last child is `GREBuoyantBody`; inherited scenes override it by
-  path. Each floater's `draft` matches its hull (`docs/buoyancy-and-interactive-waves-plan.md`
-  lists them). The template body's `linear_damp_mode` is Replace, so Godot's
-  default damping does not add to the water's drag.
+  path. Each floater's `draft` matches its hull. The template body's
+  `linear_damp_mode` is Replace, so Godot's default damping does not add to the
+  water's drag.
 - A non-uniformly scaled collision shape gives zero inverse inertia; set
   `inertia` explicitly (as `floating_box.tscn` does).
 - No `/** */` doc comments in `.gdshader`/`.gdshaderinc` (editor extracts them
@@ -251,10 +252,11 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
 - Transparency: water is in the transparent pass; light from behind goes into
   `EMISSION` (no `ALPHA`) via `underwater_transmittance()`, albedo scaled by
   `1 − transmittance` (same transmittance). Keep `depth_draw_always`,
-  `cast_shadow` off and `mat_water.tres` `render_priority` below every other
-  transparent material, except the underwater view (one below) and
-  `GREWaterMask` lids (−30, they must draw first). Caustics only in the water
-  (`caustic_light()`).
+  `cast_shadow` off and `mat_water.tres` `render_priority` (−20) ordered cleanly
+  in the transparent stack: `GREWaterMask` lids (−30) → underwater view (−21) →
+  ocean water (−20) → `GREOceanDeckWater` (−19) → `GREOceanFluid3D` SSFR (−18) →
+  other transparents (0+). Caustics only in the water (`caustic_light()`) and
+  deck water.
 - `GREWaveSpectrum.displacement_scale` 1 = physical JONSWAP height (the demo uses
   1; higher makes waves steeper than water allows and over-stiff boats capsize).
   `whitecap` thresholds include it (default 0.8 for 1); retune them together. Foam is coverage averaged by
@@ -285,10 +287,32 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
   wave). The FFT buffer holds an input and an output half; pass order: source,
   forward FFT, evolve (exact dispersion with the spectrum's `water_depth`),
   inverse FFT, two output passes, mips. Keep the dispersion exact: a spatial
-  kernel cannot draw a Kelvin wake (plan, Phase 0.1). `interaction_fade()` in
+  kernel cannot draw a Kelvin wake. `interaction_fade()` in
   `water.gdshaderinc` is copied in `surface_query.glsl`
   (`GREOceanSurfaceQueries.INTERACTION_FADE_START`); change both. Water debug
   views 16, 17, 18 show its height, slopes and foam.
+- Hull topography & deck shallow water (`GREHullTopography`, `GREOceanDeckWater`):
+  `GREBuoyantBody` bakes a `128 × 256` ship-local `RGBA32F` topography (`R` bed
+  `B(x,z)`, `G` smooth 2D Euclidean SDF inside coverage with `0.5` on the hull
+  contour, `B` hull bottom, `A` local rim height) plus a `40 × 28 × 80` 3D solid
+  hull occupancy volume (`sdf3d_occupancy`). `water.gdshaderinc` masks open-ocean
+  waves inside nearby hull cavities (`topo.g > 0.66`). Up to 4 nearby decked hulls
+  run a non-inertial 2.5D shallow-water solver (`deck_swe.glsl`, 6 substeps/tick),
+  async volume/CoM load reduction (`deck_reduce.glsl` → `GREWaterSurface.get_deck_water_load()`),
+  and displaced pure-water deck rendering (`deck_water.gdshader`, render priority −19).
+- Local 3D ship-water fluid (`GREOceanFluid3D`, Route A):
+  a world-aligned sliding Narrow-Band GPU MLS-MPM solver (`mpm_fluid.glsl`: `80 × 40 × 128`
+  grid, 128K recycled particles, 3 substeps/tick, 2-pass Eulerian-density Tait EOS with
+  zero tensile stress) around the closest active hull, coupled to multi-cascade FFT ocean
+  heights/orbital velocities (`ocean_sampling.glslinc`) and a GPU-baked `R16F` 3D hull SDF
+  (`hull_sdf_3d.glsl`, 3-pass exact anisotropic EDT). Rendered as a continuous refractive
+  3D liquid surface and multi-scale airborne spray droplets via Yu & Turk (2013) 3D
+  anisotropic ellipsoid splatting (`fluid_splat.glsl`), Truong & Yuksel (2018)
+  Narrow-Range depth filtering (`fluid_smooth.glsl`), and `fluid_surface.gdshader`
+  (render priority −18; premultiplied `z * cov` in `RGBA16F`). Foam on deck water and
+  3D fluid is currently disabled while pure hydrodynamic interaction is tuned. Use
+  `GREOceanSystem.set_interaction_debug_view(deck_mode, fluid_mode)` for live
+  topography, SWE depth/velocity, raw splat, normal and depth diagnostics.
 - Wake foam (`interaction_foam.glsl`): coverage in two halves of a buffer
   (read one step, written the next), moved by the surface drift in whole
   cells (never resampled: no blur), the remainder an offset the foam pass and
@@ -304,9 +328,11 @@ the addon's `README.md` and the scripts' `##` doc comments before changing it.
   (4 spectra, inverse) and `GREOceanInteraction` (1, forward and inverse).
 - Includes aren't tracked by the importer: after editing an include, delete
   `.godot/imported/<name>-*` of every shader using it (touching is not
-  enough). `ocean_sampling.glslinc` → `surface_query.glsl`;
+  enough). `ocean_sampling.glslinc` → `surface_query.glsl`, `deck_swe.glsl`,
+  `mpm_fluid.glsl`;
   `interaction_common.glslinc` → `interaction_source.glsl`,
-  `interaction_output.glsl`, `interaction_foam.glsl`, `surface_query.glsl`;
+  `interaction_output.glsl`, `interaction_foam.glsl`, `surface_query.glsl`,
+  `deck_swe.glsl`;
   `atmosphere_common.glslinc` → `atmosphere_*.glsl`, `aerial_perspective.glsl`,
   `cloud_raymarch.glsl`, `cloud_trace.glsl`;
   `cloud_noise.glslinc` → `cloud_noise_bake.glsl`, `cloud_weather.glsl`;

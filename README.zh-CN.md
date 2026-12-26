@@ -21,7 +21,7 @@
 | --- | --- |
 | [`gre_core`](addons/gre_core/README.zh-CN.md) | 共用的约定（`GREWaterSurface`、`GREWindSource`）和 GPU 辅助工具。 |
 | [`gre_wind_system`](addons/gre_wind_system/README.zh-CN.md) | 一股带阵风的风，海浪和云都跟随它。 |
-| [`gre_ocean_system`](addons/gre_ocean_system/README.zh-CN.md) | 在 GPU 上计算的 FFT 海浪和延伸到地平线的多细节层次网格；还有水体着色、泡沫、反射、船只尾迹和水面高度查询。 |
+| [`gre_ocean_system`](addons/gre_ocean_system/README.zh-CN.md) | 在 GPU 上计算的 FFT 海浪和延伸到地平线的多细节层次网格；还有水体着色、泡沫、反射、船只尾迹、甲板上浪浅水模拟、船周局部 3D MLS-MPM 流体交互和水面高度查询。 |
 | [`gre_sky_system`](addons/gre_sky_system/README.zh-CN.md) | 按天文规律运行的太阳和月亮、物理大气、体积云、星星和行星。它照亮场景并测量光照。 |
 | [`gre_exposure_system`](addons/gre_exposure_system/README.zh-CN.md) | 根据测得的光照为相机曝光，像人眼一样适应。 |
 | [`gre_buoyancy_system`](addons/gre_buoyancy_system/README.zh-CN.md) | 让刚体漂浮：以设定的吃水深度静止，随波起伏，顺风漂移。 |
@@ -90,7 +90,9 @@ GREWindSystem --- wind ---> GREOceanSystem <--- sky source --- GRESkySystem --- 
 射击的卡拉维尔帆船、一个浮标、一个罗盘 HUD，以及一个隐藏的调试面板，可以实时调整
 大多数海洋、天空和风的参数。武器（`gre_projectile_launcher_system`、
 `gre_floating_boat_template`）只是演示玩法，不属于开源插件。
-`demo/ocean_optics_debug.tscn` 是一个更轻的场景，用来调整水体着色。
+`demo/ocean_optics_debug.tscn` 是一个更轻的场景，用来调整水体着色；
+`demo/ship_water_debug.tscn` 是一个最小船水交互调试场景，内置多视角切换、一键船头
+砸水、暂停/慢放及底层模拟 Debug Render 可视化视图。
 
 | 输入 | 操作 |
 | --- | --- |
@@ -112,7 +114,7 @@ examples/    只使用开源插件的示例场景
 demo/        演示场景、船只和第三方模型
 systems/     演示用的辅助代码：相机、调试面板、罗盘 HUD
 tools/       开发脚本（lint、星表、银河、示例船体）
-docs/        设计记录和图片
+docs/        截图与图片
 ```
 
 `CONTRIBUTING.md` 说明如何报告问题和提交修改，`AGENTS.md` 是修改代码的工作规则，

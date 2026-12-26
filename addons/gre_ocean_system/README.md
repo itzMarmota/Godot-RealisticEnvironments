@@ -54,9 +54,24 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
   (not the deeper they sit), plus foam where wake crests grow steep. It drifts
   with the surface drift and fades over about 8 s, and it is drawn as the
   whitecaps are (lace, roughness, light), so `foam_intensity` scales it too.
-- **Open hulls.** The water skips pixels a `GREWaterMask` lid marks in the
-  stencil buffer (see `gre_core`), so it does not show inside open boats. Every
-  water shader tier has the `stencil_mode` line; add it to a custom one.
+- **Open hulls, deck green water and local 3D MLS-MPM fluid.** The water skips
+  pixels a `GREWaterMask` lid marks in the stencil buffer (see `gre_core`), and
+  also masks out open-ocean waves inside the 3D hull cavity of nearby hulls
+  reporting a `GREHullTopography` (using its smooth 2D Euclidean SDF mask).
+  On hulls with concave decks (up to 4 nearest the camera), a non-inertial
+  ship-space 2.5D shallow-water solver (`deck_water_intensity`) simulates wave
+  overtopping, slamming run-up, sloshing around deck obstacles (cannons, masts,
+  hatches), wet wood darkening, and scupper drainage, rendered with the ocean's
+  refraction, caustics and reflections. Around the closest active hull, a
+  world-aligned sliding **Narrow-Band GPU MLS-MPM** 3D fluid solver
+  (`spray_sheet_intensity`, `80×40×128` grid, 128K recycled particles) couples
+  multi-cascade FFT wave heights and orbital velocities to a GPU-baked 3D solid
+  hull SDF (`hull_sdf_3d.glsl`), producing physically displaced bow sheets,
+  overturning wakes and multi-scale airborne spray droplets rendered via
+  3D anisotropic ellipsoid splatting (Yu & Turk 2013) and Narrow-Range depth
+  filtering (Truong & Yuksel 2018) with pure-water refraction and optics (foam
+  on deck water and 3D fluid is currently disabled while tuning pure liquid
+  interaction).
 
 The sea lies at `water_level`. The node's own transform is ignored.
 
@@ -84,7 +99,7 @@ The sea lies at `water_level`. The node's own transform is ignored.
 | Foam | `foam_color`, `foam_intensity`, `foam_roughness`, the foam pattern texture and its tile size. |
 | Sky | `sky_source_path`, reflection strength and F0, the sun's highlight; **Manual Sky** values for when there is no sky source. |
 | Reflections | `reflection_mode`: `SKY_ONLY`, `SCREEN_SPACE` or `PLANAR` (default), plus the planar reflection's resolution and clipping. Render layer 20 (`reflection_water_layer`) is reserved for the water. |
-| Interactive Waves | `interaction_map_size` (Off, 256, 512 or 1024 cells) and `interaction_cell_size` (default 0.25 m): together the window around the camera where hulls make waves (512 × 0.25 m = 128 m). The window is centred on the camera (turning the camera changes nothing) and fades out at its edge. |
+| Interactive Waves | `interaction_map_size` (Off, 256, 512 or 1024 cells) and `interaction_cell_size` (default 0.25 m): together the window around the camera where hulls make waves (512 × 0.25 m = 128 m). The window is centred on the camera (turning the camera changes nothing) and fades out at its edge. `deck_water_intensity` (1 = physical, 0 = off while keeping 3D hull ocean-wave masking) scales green-water overtopping and deck sloshing on concave ship decks. `spray_sheet_intensity` (1 = physical, 0 = off) scales the local Narrow-Band GPU MLS-MPM 3D fluid simulation around the closest ship. |
 | Quality | `shader_quality` (`LOW`, `MEDIUM`, `HIGH`), `simulation_map_size` (128–1024), `max_wave_phase_step`, `fragment_cascade_limit`, `use_bicubic_normals`, `mesh_base_cell_size`. |
 | Material | `water_material`: the template the ocean copies. The ocean renders with a private duplicate. |
 
@@ -92,7 +107,9 @@ From code: `get_wind_speed()` and `get_wind_direction_degrees()` give the wind
 the waves follow. `get_water_material()` returns the material actually used. To
 show single shading terms, set its `water_debug_view` uniform (1–18) at
 runtime; 16 and 17 show the interactive waves' height and slopes, 18 their
-foam.
+foam. Call `set_interaction_debug_view(deck_mode, fluid_mode)` to inspect the
+underlying deck SWE / hull topography (`deck_mode` 0–3) and 3D MLS-MPM splats,
+normals and depth (`fluid_mode` 0–4).
 
 ### Water queries
 
@@ -138,4 +155,6 @@ frame.
   way by default), at most 16 at once (the nearest). A battleship's long wake
   needs a coarser second window, which is not there yet.
 - Only the drawing is curved. Queries and reflections treat the sea as flat.
-- No splashes yet.
+- Green-water deck overtopping and sloshing are simulated on up to 4 nearby
+  ships; the local Narrow-Band GPU MLS-MPM 3D fluid domain tracks the closest
+  active ship with a `GREHullTopography`.

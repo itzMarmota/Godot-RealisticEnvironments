@@ -331,6 +331,13 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 	set(value):
 		interaction_cell_size = maxf(value, 0.01)
 		_setup_interaction()
+## Strength of green-water overtopping, deck sloshing and hull slamming wave run-up on
+## buoyant hulls with concave decks (1 = physical, 0 = off while keeping 3D hull
+## ocean-wave masking active).
+@export_range(0.0, 4.0, 0.01, "or_greater") var deck_water_intensity := 1.0
+## Strength of 3D overturning bow wave sheets and overboard scupper waterfalls coupled
+## to deck water and hull wave impacts (1 = physical, 0 = off).
+@export_range(0.0, 4.0, 0.01, "or_greater") var spray_sheet_intensity := 1.0
 
 @export_group('Quality')
 ## Water shader tier. High has every feature; Medium shortens the refraction search,
@@ -464,6 +471,11 @@ var _interaction : GREOceanInteraction
 var _interaction_map := Texture2DRD.new()
 var _interaction_foam_map := Texture2DRD.new()
 var _flat_interaction_map : ImageTexture
+## Ship-local 2.5D shallow-water green-water solver and 3D hull ocean mask manager
+## (runtime only; null in the editor or if its GPU resources fail).
+var _deck_water : GREOceanDeckWater
+## Coupled 3D bow wave-sheet and overboard scupper waterfall SSFR solver (runtime only).
+var _fluid_3d : GREOceanFluid3D
 
 
 func _init() -> void:
@@ -501,6 +513,8 @@ func _ready() -> void:
 	_setup_wave_generator()
 	_setup_underwater()
 	_setup_interaction()
+	_setup_deck_water()
+	_setup_fluid_3d()
 	_push_all_shader_parameters()
 
 func _process(delta : float) -> void:
@@ -526,15 +540,59 @@ func _process(delta : float) -> void:
 		_update_waves(delta)
 		_update_micro_roughness()
 		_update_cascade_uniforms()
+	if _deck_water != null:
+		_deck_water.update_visuals(_time, _surface_queries.get_disturbances())
+	if _fluid_3d != null:
+		_fluid_3d.render_surface(camera, Vector2i(get_viewport().get_visible_rect().size), _time, spray_sheet_intensity, _camera_underwater)
 	_dispatch_surface_queries()
 
 
 func _physics_process(delta : float) -> void:
-	if _interaction == null:
-		return
-	_interaction.step(delta, get_viewport().get_camera_3d(), _surface_queries.get_disturbances(), spectrum.water_depth, _get_surface_drift())
-	_set_water_shader_parameter(&'interaction_window', _interaction.get_window())
-	_set_water_shader_parameter(&'interaction_foam_offset', _interaction.get_foam_offset())
+	var camera := get_viewport().get_camera_3d()
+	var disturbances := _surface_queries.get_disturbances()
+	var drift := _get_surface_drift()
+	var disp_a : RID = _wave_generator.descriptors[&'displacement_map_a'].rid if _wave_generator != null and _has_wave_output else RID()
+	var disp_b : RID = _wave_generator.descriptors[&'displacement_map_b'].rid if _wave_generator != null and _has_wave_output else RID()
+	var cascade_count := cascades.size() if _wave_generator != null and _has_wave_output else 0
+	if _deck_water != null:
+		var loads := _deck_water.step(
+			delta,
+			camera,
+			disturbances,
+			disp_a,
+			disp_b,
+			_cascade_data,
+			cascade_count,
+			water_level,
+			drift,
+			_interaction,
+			deck_water_intensity
+		)
+		_surface_queries.set_deck_water_loads(loads)
+		_set_water_shader_parameter(&'hull_mask_count', _deck_water.active_mask_count)
+		if _deck_water.active_mask_count > 0:
+			_set_water_shader_parameter(&'hull_world_to_local', _deck_water.active_world_to_local)
+			_set_water_shader_parameter(&'hull_grid_bounds', _deck_water.active_grid_bounds)
+			_set_water_shader_parameter(&'hull_height_limits', _deck_water.active_height_limits)
+	if _fluid_3d != null:
+		var wind_xz := GREWindSource.direction_to_vector(get_wind_direction_degrees()) * get_wind_speed()
+		_fluid_3d.step_physics(
+			delta,
+			_time,
+			camera,
+			disturbances,
+			disp_a,
+			disp_b,
+			_cascade_data,
+			cascade_count,
+			water_level,
+			wind_xz,
+			spray_sheet_intensity
+		)
+	if _interaction != null:
+		_interaction.step(delta, camera, disturbances, spectrum.water_depth, drift)
+		_set_water_shader_parameter(&'interaction_window', _interaction.get_window())
+		_set_water_shader_parameter(&'interaction_foam_offset', _interaction.get_foam_offset())
 
 
 ## Wind speed (m/s) the waves follow: the wind source's, else the spectrum's.
@@ -560,6 +618,19 @@ func get_water_material() -> ShaderMaterial:
 		if _material.shader in WATER_SHADERS:
 			_material.shader = WATER_SHADERS[shader_quality]
 	return _material
+
+
+## Switches diagnostic debug visualization for the coupled ship-water interaction solvers.
+## deck_mode: 0 = shaded, 1 = SWE depth + grid, 2 = SWE velocity, 3 = baked hull topography.
+## fluid_mode: 0 = shaded, 1 = thickness/coverage X-Ray, 2 = world normals, 3 = depth contours,
+## 4 = raw unsmoothed splat ellipsoids.
+func set_interaction_debug_view(deck_mode : int, fluid_mode : int) -> void:
+	var clamped_deck := clampi(deck_mode, 0, 3)
+	var clamped_fluid := clampi(fluid_mode, 0, 4)
+	_set_water_shader_parameter(&'deck_debug_mode', clamped_deck)
+	_set_water_shader_parameter(&'fluid_debug_mode', clamped_fluid)
+	if _fluid_3d != null:
+		_fluid_3d.bypass_smoothing = (clamped_fluid == 4)
 
 
 ## The surface water's mean drift (m/s, world space): downwind at a share of the wind
@@ -599,6 +670,7 @@ func _push_all_shader_parameters() -> void:
 	_lod_grid.set_cell_size(mesh_base_cell_size, true)
 	_bind_wave_textures()
 	_bind_interaction_map()
+	_bind_hull_topography()
 	_update_cascade_uniforms()
 	_update_planar_reflection_settings()
 
@@ -631,6 +703,10 @@ func _setup_wave_generator() -> void:
 	if not _is_running():
 		return
 	_surface_queries.clear_uniform_set_cache()
+	if _deck_water != null:
+		_deck_water.clear_wave_uniform_set_cache()
+	if _fluid_3d != null:
+		_fluid_3d.clear_wave_uniform_set_cache()
 	_has_wave_output = false
 	for state in _cascade_states:
 		state.regenerate()
@@ -678,6 +754,10 @@ func _bind_wave_textures() -> void:
 func _setup_interaction() -> void:
 	if not _is_running() or Engine.is_editor_hint():
 		return
+	if _deck_water != null:
+		_deck_water.clear_interaction_uniform_set_cache()
+	if _fluid_3d != null:
+		_fluid_3d.clear_interaction_uniform_set_cache()
 	# The previous simulation is freed when this returns, after its map is unbound.
 	var _previous_interaction := _interaction
 	_interaction = null
@@ -705,6 +785,46 @@ func _bind_interaction_map() -> void:
 		_flat_interaction_map = ImageTexture.create_from_image(Image.create_empty(1, 1, false, Image.FORMAT_RGBAH))
 	_set_water_shader_parameter(&'interaction_map', _flat_interaction_map, true)
 	_set_water_shader_parameter(&'interaction_foam_map', _flat_interaction_map, true)
+
+## Initializes the ship-local 2.5D shallow-water solver and 3D hull ocean mask manager
+## (runtime only).
+func _setup_deck_water() -> void:
+	if not _is_running() or Engine.is_editor_hint() or _deck_water != null:
+		return
+	var dw := GREOceanDeckWater.new()
+	dw.init_gpu(self, get_water_material())
+	if dw.context.failed:
+		push_error("GREOceanSystem %s: the deck water GPU resources failed; deck water and 3D hull masking are disabled." % get_path())
+	else:
+		_deck_water = dw
+		for parameter : StringName in _parameter_cache:
+			_deck_water.set_shader_parameter(parameter, _parameter_cache[parameter])
+		_deck_water.set_screen_space_reflections(reflection_mode != ReflectionMode.SKY_ONLY)
+		_deck_water.set_render_layers(layers)
+	_bind_hull_topography()
+
+func _bind_hull_topography() -> void:
+	if _deck_water != null:
+		_set_water_shader_parameter(&'hull_topography', _deck_water.topography_texture, true)
+	else:
+		_set_water_shader_parameter(&'hull_mask_count', 0)
+		_set_water_shader_parameter(&'hull_topography', _get_flat_wave_maps(), true)
+
+## Initializes the coupled 3D bow wave-sheet and scupper waterfall SSFR solver (runtime only).
+func _setup_fluid_3d() -> void:
+	if not _is_running() or Engine.is_editor_hint() or _fluid_3d != null:
+		return
+	var fl := GREOceanFluid3D.new()
+	fl.init_gpu(self, get_water_material())
+	if fl.context.failed:
+		push_error("GREOceanSystem %s: the 3D fluid surface GPU resources failed; bow sheets and waterfalls are disabled." % get_path())
+	else:
+		_fluid_3d = fl
+		for parameter : StringName in _parameter_cache:
+			_fluid_3d.set_shader_parameter(parameter, _parameter_cache[parameter])
+		_fluid_3d.bypass_smoothing = (int(_parameter_cache.get(&'fluid_debug_mode', 0)) == 4)
+		_fluid_3d.set_screen_space_reflections(reflection_mode != ReflectionMode.SKY_ONLY)
+		_fluid_3d.set_render_layers(layers)
 
 ## A 1x1, one-layer texture array of zeros: flat water, no slopes, no foam.
 func _get_flat_wave_maps() -> Texture2DArray:
@@ -1036,11 +1156,19 @@ func _update_planar_reflection_settings() -> void:
 	if not _is_running():
 		return
 	_set_water_shader_parameter(&'screen_space_reflections_enabled', reflection_mode == ReflectionMode.SCREEN_SPACE)
+	if _deck_water != null:
+		_deck_water.set_screen_space_reflections(reflection_mode != ReflectionMode.SKY_ONLY)
+	if _fluid_3d != null:
+		_fluid_3d.set_screen_space_reflections(reflection_mode != ReflectionMode.SKY_ONLY)
 	var planar := reflection_mode == ReflectionMode.PLANAR
 	# Planar reflections never render in the editor, and the renderer is only created once enabled.
 	if Engine.is_editor_hint() or (_reflection_renderer == null and not planar):
 		_set_water_shader_parameter(&'planar_reflection_enabled', false)
 		_set_water_shader_parameter(&'planar_reflection_strength', 0.0)
+		if _deck_water != null:
+			_deck_water.set_render_layers(layers)
+		if _fluid_3d != null:
+			_fluid_3d.set_render_layers(layers)
 		return
 	if _reflection_renderer == null:
 		_reflection_renderer = OceanReflectionRenderer.new(_set_water_shader_parameter)
@@ -1055,6 +1183,10 @@ func _update_planar_reflection_settings() -> void:
 	_reflection_renderer.clip_below_water = reflection_clip_below_water
 	_reflection_renderer.clip_bias = reflection_clip_bias
 	_reflection_renderer.apply(self, water_level)
+	if _deck_water != null:
+		_deck_water.set_render_layers(layers)
+	if _fluid_3d != null:
+		_fluid_3d.set_render_layers(layers)
 
 ## The ambient light of the planar reflection (radiance): the sky's RGB irradiance
 ## divided by pi when available, falling back to scalar luminance or manual sky.
@@ -1152,6 +1284,10 @@ func _set_water_shader_parameter(parameter: StringName, value: Variant, force :=
 	# (parameters it does not declare are ignored).
 	if _underwater_material != null:
 		_underwater_material.set_shader_parameter(parameter, value)
+	if _deck_water != null:
+		_deck_water.set_shader_parameter(parameter, value)
+	if _fluid_3d != null:
+		_fluid_3d.set_shader_parameter(parameter, value)
 
 func _dispatch_surface_queries() -> void:
 	# Without a generator (no cascades, or its GPU resources failed) the ocean is flat
@@ -1173,6 +1309,14 @@ func _dispatch_surface_queries() -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
+		# Release 3D fluid and deck water first so uniform sets referencing shared ship,
+		# wave and interaction RIDs are freed while those targets are still alive.
+		if _fluid_3d != null:
+			_fluid_3d.release()
+			_fluid_3d = null
+		if _deck_water != null:
+			_deck_water.release()
+			_deck_water = null
 		# Unbound before the generator frees the textures behind them.
 		_displacement_maps_a.texture_rd_rid = RID()
 		_displacement_maps_b.texture_rd_rid = RID()

@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://cl3f13pqpj5ym"
+path="res://.godot/imported/deck_swe.glsl-47a7a66fd97353b25c1722ee68462316.res"
+
+[deps]
+
+source_file="res://addons/gre_ocean_system/shaders/compute/deck_swe.glsl"
+dest_files=["res://.godot/imported/deck_swe.glsl-47a7a66fd97353b25c1722ee68462316.res"]
+
+[params]
+

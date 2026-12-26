@@ -225,6 +225,20 @@ func _add_ocean_controls(parent : VBoxContainer) -> void:
 			water.foam_intensity = value
 	)
 
+	var deck_water_intensity := _add_float_row(parent, "Deck Water Intensity", "Strength of green-water overtopping, deck sloshing and hull slamming wave run-up on concave ship decks (1 = physical, 0 = off).", 0.0, 4.0, 0.01, true)
+	deck_water_intensity.name = "DeckWaterIntensity"
+	deck_water_intensity.value_changed.connect(func(value : float) -> void:
+		if not _is_syncing and water:
+			water.deck_water_intensity = value
+	)
+
+	var spray_sheet_intensity := _add_float_row(parent, "3D Bow Sheet & Waterfalls", "Strength of 3D overturning bow wave sheets and overboard scupper waterfalls coupled to deck water (1 = physical, 0 = off).", 0.0, 4.0, 0.01, true)
+	spray_sheet_intensity.name = "SpraySheetIntensity"
+	spray_sheet_intensity.value_changed.connect(func(value : float) -> void:
+		if not _is_syncing and water:
+			water.spray_sheet_intensity = value
+	)
+
 	update_spin.name = "MaxWavePhaseStep"
 	cell_size.name = "MeshBaseCellSize"
 	foam_color.name = "FoamColor"
@@ -486,6 +500,8 @@ func _populate_values() -> void:
 
 	_set_named_spin("MaxWavePhaseStep", water.max_wave_phase_step)
 	_set_named_spin("MeshBaseCellSize", water.mesh_base_cell_size)
+	_set_named_spin("DeckWaterIntensity", water.deck_water_intensity)
+	_set_named_spin("SpraySheetIntensity", water.spray_sheet_intensity)
 	for channel in 3:
 		var channel_name : String = ["R", "G", "B"][channel]
 		_set_named_spin("WaterAbsorption" + channel_name, water.water_absorption[channel])
@@ -498,6 +514,8 @@ func _populate_values() -> void:
 	_set_named_spin("SkyReflectionStrength", water.sky_reflection_strength)
 	_set_named_spin("SunSpecularStrength", water.sun_specular_strength)
 	_set_named_spin("MeshBaseCellSize", water.mesh_base_cell_size)
+	_set_named_spin("DeckWaterIntensity", water.deck_water_intensity)
+	_set_named_spin("SpraySheetIntensity", water.spray_sheet_intensity)
 	_set_named_check("UseExternalWind", not water.wind_source_path.is_empty())
 	if wind_source:
 		_set_named_spin("ExternalWindSpeed", _get_wind_source_speed())

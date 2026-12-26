@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://cio0d5jbo27l0"
+path="res://.godot/imported/hull_sdf_3d.glsl-45451e0d0666d148dcaa181743a40e55.res"
+
+[deps]
+
+source_file="res://addons/gre_ocean_system/shaders/compute/hull_sdf_3d.glsl"
+dest_files=["res://.godot/imported/hull_sdf_3d.glsl-45451e0d0666d148dcaa181743a40e55.res"]
+
+[params]
+

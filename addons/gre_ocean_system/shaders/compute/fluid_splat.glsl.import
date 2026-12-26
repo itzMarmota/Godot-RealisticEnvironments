@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://c4g7b43fvhuy1"
+path="res://.godot/imported/fluid_splat.glsl-d0efa244111584d509ec1e2d55ba7b2c.res"
+
+[deps]
+
+source_file="res://addons/gre_ocean_system/shaders/compute/fluid_splat.glsl"
+dest_files=["res://.godot/imported/fluid_splat.glsl-d0efa244111584d509ec1e2d55ba7b2c.res"]
+
+[params]
+

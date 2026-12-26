@@ -22,7 +22,7 @@ own. They connect through small contracts instead of each other's types.
 | --- | --- |
 | [`gre_core`](addons/gre_core/README.md) | The shared contracts (`GREWaterSurface`, `GREWindSource`) and GPU helpers. |
 | [`gre_wind_system`](addons/gre_wind_system/README.md) | One wind with gusts. The waves and the clouds follow it. |
-| [`gre_ocean_system`](addons/gre_ocean_system/README.md) | FFT waves computed on the GPU and a level-of-detail mesh to the horizon. Also water shading, foam, reflections, boat wakes and water-height queries. |
+| [`gre_ocean_system`](addons/gre_ocean_system/README.md) | FFT waves computed on the GPU and a level-of-detail mesh to the horizon. Also water shading, foam, reflections, boat wakes, deck green-water sloshing, local 3D MLS-MPM hull fluid interaction and water-height queries. |
 | [`gre_sky_system`](addons/gre_sky_system/README.md) | Astronomical sun and moon, a physical atmosphere, volumetric clouds, stars and planets. It lights the scene and meters that light. |
 | [`gre_exposure_system`](addons/gre_exposure_system/README.md) | Exposes the camera for that light, adapting like an eye. |
 | [`gre_buoyancy_system`](addons/gre_buoyancy_system/README.md) | Floats rigid bodies: they rest at a set draft, ride the waves and drift downwind. |
@@ -96,8 +96,10 @@ show warnings in the Scene dock.
 swivel gun. There is a caravel you can shoot, a buoy, a compass HUD
 and a hidden debug panel for most ocean, sky and wind settings. The weapons
 (`gre_projectile_launcher_system`, `gre_floating_boat_template`) are demo gameplay and
-not part of the open-source addons. `demo/ocean_optics_debug.tscn` is a
-lighter scene for tuning the water's shading.
+not part of the open-source addons. `demo/ocean_optics_debug.tscn` is a lighter scene for tuning the water's
+shading, and `demo/ship_water_debug.tscn` is a minimal ship-water interaction
+sandbox with preset camera angles, bow-drop triggers, pause/slow-motion and
+underlying simulation debug render views.
 
 | Input | Action |
 | --- | --- |
@@ -119,7 +121,7 @@ examples/    Example scenes that use only the open-source addons
 demo/        The demo scenes, ships and third-party models
 systems/     Demo support code: camera rig, debug panel, compass HUD
 tools/       Development scripts (lint, star catalog, Milky Way, example hull)
-docs/        Design records and images
+docs/        Screenshots and images
 ```
 
 `CONTRIBUTING.md` explains how to report problems and send changes,

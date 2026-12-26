@@ -13,7 +13,8 @@
 | --- | --- |
 | `GREWaterSurface` | 水面约定。水体模拟（`GREOceanSystem`）为每个 `World3D` 注册一个；需要采样水面的代码通过 `GREWaterSurface.find(node)` 找到它。它还给出表层漂流（`get_surface_drift()`），即水顺风的平均流动，带着泡沫和漂浮物移动。 |
 | `GREWaterSurfaceQueryResult`、`GREWaterSurfaceSample` | 水面查询的结果：每个点的水面高度、法线、位移和水的速度。 |
-| `GREWaterDisturbance` | 水中的一个船体，即 `GREWaterSurface.submit_disturbance()` 接收的数据：船体轮廓、吃水深度和其下方水的速度。水面会画出它的运动激起的波浪。 |
+| `GREWaterDisturbance` | 水中的一个船体，即 `GREWaterSurface.submit_disturbance()` 接收的数据：船体轮廓、吃水深度、刚体运动学、烘焙的 `GREHullTopography` 及其下方水的速度。水面会画出它的运动激起的波浪、剔除穿入三维船腔的海浪、求解甲板上浪浅水流动，并驱动船周局部 3D MLS-MPM 流体碰撞。 |
+| `GREHullTopography` | 从漂浮刚体的视觉网格（缺失时退回碰撞形状）自动烘焙的船体局部 2.5D 高程（含平滑 2D 欧氏 SDF 轮廓掩码）与 `40×28×80` 三维实心占据体，用于三维船腔海面遮罩、甲板上浪浅水方程模拟及 GPU 三维船体 SDF 流体刚体碰撞。 |
 | `GREWaterMask` | 让开放船体内没有水：一个看不见的盖子，在模板缓冲中做标记，水面不在那里绘制。 |
 | `GREWindSource` | 通过方法或属性读取任意风源（`GREWindSystem` 或你自己的节点）。 |
 | `GREProjectSetup` | 供各插件补充缺少的项目设置（全局着色器 uniform、输入动作），不改动已有设置。 |

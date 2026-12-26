@@ -233,6 +233,16 @@ uniform sampler2D interaction_foam_map : filter_linear_mipmap_anisotropic, repea
 uniform vec2 interaction_foam_offset = vec2(0.0);
 uniform vec4 interaction_window = vec4(0.0, 0.0, 1.0, 1.0); // centre x, z, half size (m), 1 / size (1/m)
 
+// 3D ship hull cavity masks (GREOceanDeckWater): discards unperturbed open-ocean fragments
+// inside a ship's 3D hull shell above its outer keel so waves never slice horizontally
+// through decks, while airborne bows keep the sea surface intact beneath their keel.
+const int MAX_HULL_MASKS = 4;
+uniform int hull_mask_count = 0;
+uniform mat4 hull_world_to_local[MAX_HULL_MASKS];
+uniform vec4 hull_grid_bounds[MAX_HULL_MASKS]; // xy = bounds_min, zw = 1 / bounds_size
+uniform vec2 hull_height_limits[MAX_HULL_MASKS]; // x = max structural y +headroom, y = unused
+uniform sampler2DArray hull_topography : filter_linear, repeat_disable;
+
 varying float foam_factor;
 // Flat (uncurved) world position of the displaced surface.
 varying vec3 water_world_position;
@@ -1254,6 +1264,19 @@ void fragment() {
 	// the pixel footprint for normal map and foam pattern filtering.
 	vec2 uv_dx = dFdx(UV);
 	vec2 uv_dy = dFdy(UV);
+	if (hull_mask_count > 0) {
+		int mask_limit = min(hull_mask_count, MAX_HULL_MASKS);
+		for (int k = 0; k < mask_limit; ++k) {
+			vec3 hull_local = (hull_world_to_local[k] * vec4(water_world_position, 1.0)).xyz;
+			vec2 hull_uv = (hull_local.xz - hull_grid_bounds[k].xy) * hull_grid_bounds[k].zw;
+			if (hull_uv.x > 0.0 && hull_uv.x < 1.0 && hull_uv.y > 0.0 && hull_uv.y < 1.0) {
+				vec4 topo = textureLod(hull_topography, vec3(hull_uv, float(k)), 0.0);
+				if (topo.g > 0.66 && hull_local.y > topo.b + 0.06 && hull_local.y < hull_height_limits[k].x) {
+					discard;
+				}
+			}
+		}
+	}
 	// The pixel footprint on the water (m): grazing views stretch it along the view
 	// direction, many times longer than wide. The normal maps are read with taps along
 	// its long axis, each at the mip of the wider of its short axis and the tap

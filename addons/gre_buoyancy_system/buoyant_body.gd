@@ -94,6 +94,9 @@ class Hull:
 ## wave, rings and the foam its speed churns up (drawn by the ocean's interactive waves,
 ## felt only through wave_response). 0 makes none.
 @export_range(0.0, 4.0, 0.01, "or_greater") var wake_strength := 1.0
+## Scales green-water wave overtopping and shallow-water deck sloshing on this hull
+## (and the weight of that water on the hull). 0 disables deck water on this body.
+@export_range(0.0, 4.0, 0.01, "or_greater") var deck_water_strength := 1.0
 ## How much the body feels the waves hulls make (GREWaterSurface.set_query_wave_response()):
 ## 0 not at all, 1 fully. It then pitches on its own bow wave, rocks crossing its own and
 ## other hulls' wakes and bobs in the rings of things dropped beside it. Inside its own
@@ -140,6 +143,8 @@ var _stability_checked := false
 var _footprint_center := Vector2.ZERO
 var _footprint_half_extents := Vector2.ONE
 var _footprint_exponent := 2.0
+var _displaced_volume := 1.0
+var _topography : GREHullTopography
 var _disturbance := GREWaterDisturbance.new()
 var _debug_instance : MeshInstance3D
 var _debug_mesh : ImmediateMesh
@@ -170,6 +175,12 @@ func _ready() -> void:
 	var half_size := (hull.high - hull.low) * 0.5
 	_footprint_half_extents = Vector2(half_size.y, half_size.x)
 	_footprint_exponent = _exponent_for_area_share(hull.area_share)
+	_displaced_volume = maxf((hull.high.x - hull.low.x) * (hull.high.y - hull.low.y) * hull.area_share * draft, 0.05)
+	_topography = GREHullTopography.build(_body, hull.low, hull.high, hull.bottom, hull.top, draft)
+	if _topography != null:
+		# Expand nominal displaced volume when the visual hull is wider than the collider.
+		var vis_area := _topography.bounds_size.x * _topography.bounds_size.y * hull.area_share
+		_displaced_volume = maxf(_displaced_volume, vis_area * draft * 0.85)
 	_water = GREWaterSurface.find(self)
 	if _water == null:
 		push_error("GREBuoyantBody %s: no water in this world (add an GREOceanSystem); buoyancy is off." % get_path())
@@ -339,9 +350,10 @@ func _read_water(result : GREWaterSurfaceQueryResult) -> void:
 ## (its waterline plane's mean depth plus draft) and how the water under it moves, so
 ## the water draws the waves its motion relative to the water makes.
 func _report_hull(result : GREWaterSurfaceQueryResult) -> void:
-	if wake_strength <= 0.0:
+	if wake_strength <= 0.0 and deck_water_strength <= 0.0:
 		_water.release_disturbance(self)
 		return
+	var state := PhysicsServer3D.body_get_direct_state(_body.get_rid())
 	var body_transform := _body.global_transform
 	var forward := -body_transform.basis.z
 	forward.y = 0.0
@@ -360,6 +372,14 @@ func _report_hull(result : GREWaterSurfaceQueryResult) -> void:
 	_disturbance.depth = clampf(draft + depth / count, 0.0, _hull_top - _hull_bottom)
 	_disturbance.water_velocity = water_velocity
 	_disturbance.wave_strength = wake_strength
+	_disturbance.body_transform = body_transform
+	_disturbance.linear_velocity = state.linear_velocity
+	_disturbance.angular_velocity = state.angular_velocity
+	_disturbance.center_of_mass_local = body_transform.basis.inverse() * state.center_of_mass
+	_disturbance.draft = draft
+	_disturbance.displaced_volume = _displaced_volume
+	_disturbance.topography = _topography
+	_disturbance.deck_water_strength = deck_water_strength
 	_water.submit_disturbance(self, _disturbance)
 
 
@@ -414,6 +434,18 @@ func _apply_forces(result : GREWaterSurfaceQueryResult) -> void:
 		force -= (forward * (forward_drag * relative.dot(forward)) + right * (sideways_drag * relative.dot(right))) * (share * probe_mass * wet)
 		total_force += force + lift
 		total_torque += arm.cross(force) + lift_arm.cross(lift)
+	# Weight and pitch/roll moment of green water currently held on the deck or bilge,
+	# scaled dimensionlessly against the hull's nominal displaced volume and applied on
+	# the centre-of-mass plane so a flooded bow dips heavily without capsizing the hull.
+	if deck_water_strength > 0.0:
+		var deck_load := _water.get_deck_water_load(self)
+		if deck_load.x > 1e-3:
+			var load_share := clampf(deck_load.x / _displaced_volume, 0.0, 0.42)
+			var water_weight := Vector3.DOWN * (_body.mass * gravity * load_share)
+			var local_com := _body.global_transform.basis.inverse() * state.center_of_mass
+			var load_point := _body.global_transform * Vector3(deck_load.y, local_com.y, deck_load.w)
+			total_force += water_weight
+			total_torque += (load_point - center_of_mass).cross(water_weight)
 	_body.apply_central_force(total_force)
 	_body.apply_torque(total_torque)
 
