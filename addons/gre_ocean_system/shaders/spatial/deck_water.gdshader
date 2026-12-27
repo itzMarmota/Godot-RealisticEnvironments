@@ -17,6 +17,7 @@ uniform float ship_layer = 0.0;
 uniform vec4 ship_grid_bounds = vec4(-1.0, -1.0, 2.0, 2.0); // xy = bounds_min, zw = bounds_size
 uniform vec2 ship_cell_size = vec2(0.06, 0.06);             // dx, dz (m)
 uniform float deck_time = 0.0;
+uniform float deck_foam_intensity = 1.0;
 // 0 = shaded, 1 = SWE depth + grid, 2 = SWE velocity field, 3 = baked hull topography (B/mask/rim)
 uniform int deck_debug_mode = 0;
 
@@ -292,7 +293,7 @@ void fragment() {
 		);
 		float sky_fresnel = rough_fresnel(no_v, surf_roughness, sky_reflection_f0);
 		// st_C.a is the advected SWE foam concentration. A damp film does not foam.
-		float air = saturate(st_C.a * foam_intensity) * smoothstep(0.003, 0.04, h_C);
+		float air = saturate(st_C.a * foam_intensity * deck_foam_intensity) * smoothstep(0.003, 0.04, h_C);
 		float tile = max(foam_detail_tile_size * 0.72, 0.01);
 		float meters_per_pixel = 2.0 * max(-VERTEX.z, 0.01) / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
 		float lod = log2(max(meters_per_pixel * float(textureSize(foam_detail, 0).x) / tile, 1.0));

@@ -19,6 +19,7 @@ uniform vec3 contact_grid; // world XZ of first column, spacing (m)
 uniform sampler2D interaction_foam_map : filter_linear_mipmap, repeat_enable;
 uniform vec2 interaction_foam_offset;
 uniform sampler2D interaction_flow_map : filter_linear, repeat_enable;
+uniform float sheet_aeration = 1.0;
 uniform float fluid_time = 0.0;
 // 1 X-ray, 2 normals, 3 depth, 4 raw splats, 5 rear only, 6 overlap.
 uniform int fluid_debug_mode = 0;
@@ -146,12 +147,12 @@ void fragment() {
 	vec2 rest = world_pos.xz + contact.xy;
 	vec3 wake = vec3(0.0);
 	vec2 foam_band = vec2(0.0);
-	vec2 foam_slide = vec2(0.0);
+	vec2 foam_velocity = vec2(0.0);
 	if (interaction_enabled) {
 		vec2 off = abs(rest - interaction_window.xy) / interaction_window.z;
 		float fade = 1.0 - smoothstep(0.8, 1.0, max(off.x, off.y));
 		wake = textureLod(interaction_map, rest * interaction_window.w, 0.0).xyz * fade;
-		foam_slide = textureLod(interaction_flow_map, (rest - interaction_foam_offset) * interaction_window.w, 0.0).zw * fade;
+		foam_velocity = textureLod(interaction_flow_map, (rest - interaction_foam_offset) * interaction_window.w, 0.0).xy;
 		foam_band = textureLod(interaction_foam_map, (rest - interaction_foam_offset) * interaction_window.w, 0.0).xy * fade;
 	}
 	// The sheet was attached before the ocean step. Span both heights
@@ -165,7 +166,8 @@ void fragment() {
 		vec3 rip_world = vec3(-rip.x, 0.0, -rip.y) * (0.22 * normal_scale * (1.0 - spray_factor * 0.5));
 		world_normal = normalize(world_normal + rip_world);
 	}
-	float sea_foam = foam_band.x;
+	// Blend the contact with the same natural history and wake mask as the ocean.
+	vec4 contact_foam = surface_foam(natural_whitecaps(rest, vec2(0.0), vec2(0.0), 0.0), foam_band, foam_velocity);
 	if (foot > 0.0) {
 		vec2 slope = wake.yz;
 		for (uint i = 0u; i < uint(min(num_cascades, fragment_cascade_limit)); ++i) {
@@ -237,14 +239,13 @@ void fragment() {
 			textureLod(foam_detail, uvw.xy, lod).r);
 		float lace = dot(pattern, weights);
 		float aeration = (0.94 * spray_factor + 0.04) * mix(0.58, 1.0, smoothstep(0.0, 0.11, thickness));
-		float air = saturate(foam_intensity * max(aeration, foam_band.y * sqrt(foot)));
+		float air = saturate(foam_intensity * sheet_aeration * max(aeration, contact_foam.g * sqrt(foot)));
 		float bubbles = smoothstep(0.91 - air, 1.09 - air, lace);
 		float foam = mix(air, bubbles, 0.68 * (1.0 - smoothstep(1.5, 5.5, lod))) * smoothstep(0.0, 0.12, air);
 		if (foot > 0.0) {
-			float amount = saturate(sea_foam * foam_intensity);
+			vec2 amount = clamp(contact_foam.rg * foam_intensity, vec2(0.0), vec2(1.0));
 			float sea_lod = max(0.0, lod - log2(max(no_v, 0.18)));
-			float mobile = smoothstep(0.0, 0.09, foam_band.x) * (1.0 - smoothstep(3.0, 6.0, sea_lod));
-			float sea_weight = foam_area(rest - mobile * foam_slide, sea_lod, amount) * foam_opacity(amount, foam_band.y * foam_intensity);
+			float sea_weight = foam_area_flow(rest, sea_lod, amount, contact_foam.ba).x * foam_opacity(amount.x, amount.y);
 			foam = mix(foam, sea_weight, foot);
 		}
 		float sheet_roughness = mix(clamp(clear_roughness + 0.09, 0.09, 0.28), foam_roughness, foam);

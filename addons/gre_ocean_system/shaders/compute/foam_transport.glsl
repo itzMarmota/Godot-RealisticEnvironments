@@ -3,14 +3,14 @@
 // Wet foam in the drifting rest grid. Phase 0 computes surface forces and
 // tangent velocities. Phase 1 exchanges the same signed flux across each
 // face from either side for Stage B residue (.x) and Stage A front (.y),
-// preserving prev_comp (.z) and diagnostic source (.w).
+// reading the diagnostic source directly from surface.w at publication.
 layout(local_size_x = 16, local_size_y = 16) in;
-layout(std430, set = 0, binding = 0) restrict buffer Foam { vec4 amount[]; };
-layout(std430, set = 0, binding = 1) restrict buffer Motion { vec4 motion[]; };
+layout(std430, set = 0, binding = 0) restrict buffer Foam { vec2 amount[]; };
+layout(std430, set = 0, binding = 1) restrict buffer Motion { vec2 motion[]; };
 layout(std430, set = 0, binding = 2) restrict readonly buffer Surface { vec4 surface[]; };
 layout(std430, set = 0, binding = 3) restrict buffer Flow { vec4 flow[]; };
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D foam_map;
-layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D flow_map;
+layout(rg16f, set = 0, binding = 5) uniform restrict writeonly image2D flow_map;
 
 layout(push_constant) uniform Params {
 	int origin_x;
@@ -38,11 +38,11 @@ uint index_of(ivec2 p) {
 }
 
 vec2 mass(ivec2 p) {
-	return inside(p) ? amount[src * count + index_of(p)].xy : vec2(0.0);
+	return inside(p) ? amount[src * count + index_of(p)] : vec2(0.0);
 }
 
 vec2 speed_at(ivec2 p) {
-	return inside(p) ? motion[src * count + index_of(p)].xy : vec2(0.0);
+	return inside(p) ? motion[src * count + index_of(p)] : vec2(0.0);
 }
 
 float curl(ivec2 p) {
@@ -116,7 +116,7 @@ vec2 limited_slope(vec2 left, vec2 right) {
 	return 0.5 * (sign(left) + sign(right)) * min(abs(left), abs(right));
 }
 
-vec2 flux(ivec2 p, ivec2 axis, inout vec4 carried, inout float weight) {
+vec2 flux(ivec2 p, ivec2 axis, inout vec2 carried, inout float weight) {
 	ivec2 other = p + axis;
 	if (!inside(other)) return vec2(0.0);
 	vec4 local = flow[index_of(p)];
@@ -129,7 +129,7 @@ vec2 flux(ivec2 p, ivec2 axis, inout vec4 carried, inout float weight) {
 	vec2 slope = limited_slope(q - mass(upstream - step_dir), mass(upstream + step_dir) - q);
 	vec2 transfer = c * (q + 0.5 * (1.0 - abs(c)) * slope);
 	float w = transfer.x + 0.5 * transfer.y + 0.08 * c;
-	carried += w * vec4(c > 0.0 ? local.xy : neighbour.xy, motion[src * count + index_of(upstream)].zw);
+	carried += w * (c > 0.0 ? local.xy : neighbour.xy);
 	weight += w;
 	return transfer;
 }
@@ -144,12 +144,11 @@ void main() {
 		flow[i] = accelerate(p);
 		return;
 	}
-	vec4 raw = amount[src * count + i];
-	vec2 q = raw.xy;
+	vec2 q = amount[src * count + i];
 	vec4 velocity = flow[i];
 	float weight = q.x + 0.5 * q.y + 0.08;
-	vec4 carried = vec4(velocity.xy, motion[src * count + i].zw) * weight;
-	vec4 outgoing = vec4(0.0);
+	vec2 carried = velocity.xy * weight;
+	vec2 outgoing = vec2(0.0);
 	float loss = 0.0;
 	vec2 net = flux(p, X, outgoing, loss);
 	net += flux(p, -X, outgoing, loss);
@@ -157,12 +156,11 @@ void main() {
 	net += flux(p, -Z, outgoing, loss);
 	q = max(q - net, vec2(0.0));
 	carried = (carried - outgoing) / max(weight - loss, 1e-5);
-	carried.zw = limit_length((carried.zw + dt * velocity.zw) * exp(-1.35 * dt), 0.65);
 	uint dest = (1u - src) * count + i;
-	amount[dest] = vec4(q, raw.z, raw.w);
+	amount[dest] = q;
 	motion[dest] = carried;
 	if (publish != 0u) {
-		imageStore(foam_map, texel, vec4(min(1.0, max(q.x, q.y)), min(1.0, q.y), 0.0, min(1.0, raw.w)));
-		imageStore(flow_map, texel, carried);
+		imageStore(foam_map, texel, vec4(min(1.0, max(q.x, q.y)), min(1.0, q.y), 0.0, min(1.0, surface[i].w)));
+		imageStore(flow_map, texel, vec4(carried, 0.0, 0.0));
 	}
 }

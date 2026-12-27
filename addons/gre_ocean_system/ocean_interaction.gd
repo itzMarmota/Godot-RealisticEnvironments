@@ -1,7 +1,7 @@
 class_name GREOceanInteraction extends RefCounted
 ## GREOceanSystem's interactive waves (internal): the waves hulls make as they move through
 ## the water (GREWaterSurface.submit_disturbance()), simulated on a window of map_size^2
-## cells around the camera. Surface queries leave them out unless their owner opts in
+## cells around the camera or its pivot. Surface queries leave them out unless their owner opts in
 ## (GREWaterSurface.set_query_wave_response()); GREOceanSurfaceQueries then reads state_buffer
 ## (docs/buoyancy-and-interactive-waves-plan.md).
 ##
@@ -13,7 +13,7 @@ class_name GREOceanInteraction extends RefCounted
 ## (foam_transport.glsl) and the mips. Its GPU resources are freed
 ## with it.
 ##
-## The window is world-locked and centred on the camera: cell c lives in texel
+## The window is world-locked and centred on the focus: cell c lives in texel
 ## c mod map_size, so the map repeats (the water samples it with repeat wrapping) and
 ## moving the window only clears the cells it enters. It does not lead the camera toward
 ## where it looks: turning the camera would swing it, clearing and fading wakes and foam
@@ -42,16 +42,16 @@ const MAX_SLOPE := 0.7
 const MAX_STEP_SHARE := 0.5
 ## Surface residue e-folding time in seconds. Only unresolved hulls use the
 ## superellipse inflow model. The nearest resolved hull reports its waterline once.
-const FOAM_LIFETIME := 8.0
+const DEFAULT_FOAM_LIFETIME := 8.0
 const FOAM_REACH := 1.35
 const CREST_FOAM_SLOPE := 0.35
 const CREST_FOAM_RATE := 1.5
 const CREST_FOAM_MAX_COVERAGE := 0.6
 
-## Diagnostic source bits in interaction_foam.glsl: entry, separation, wake crests, deposits, natural whitecaps, wet transport.
-const ALL_FOAM_SOURCES := 63
+## Diagnostic source bits in interaction_foam.glsl: entry, separation, wake crests, deposits, wet transport.
+const ALL_FOAM_SOURCES := 31
 const _SEPARATION := 2
-const _TRANSPORT := 32
+const _TRANSPORT := 16
 const _MAX_CASCADES := 8
 ## The fluid solver sets this for one tick to suppress duplicate hull emission.
 var resolved_hull : GREWaterDisturbance
@@ -64,7 +64,7 @@ var cell_size : float
 ## Check context.failed after init_gpu().
 var context : GRERenderingContext
 ## The maps the water samples (rgba16f, full mips): the waves (height, slope x, slope z,
-## squared slope) and the foam (coverage, active, submerged air, source).
+## squared slope) and the foam (coverage, active, reserved, source).
 var map : GRERenderingContext.Descriptor
 var foam_map : GRERenderingContext.Descriptor
 ## The FFT buffer: an input half, then the output half holding the state after the last
@@ -74,7 +74,7 @@ var state_buffer : GRERenderingContext.Descriptor
 ## Air and wave impulse pairs, followed by front density, then interleaved
 ## X/Z momentum (air times residual m/s, fixed-point x4096).
 var feedback_buffer : GRERenderingContext.Descriptor
-## World slip xy and rest-space material offsets zw, metres/s and metres.
+## Horizontal velocity relative to the displaced sea, in m/s.
 var flow_map : GRERenderingContext.Descriptor
 var _foam_buffer : GRERenderingContext.Descriptor
 var _foam_shader := RID()
@@ -136,9 +136,9 @@ func init_gpu(size : int, cell : float) -> void:
 	var fft_buffer := context.create_storage_buffer(map_size * map_size * 2 * 8)
 	state_buffer = fft_buffer
 	_hull_buffer = context.create_storage_buffer(MAX_DISTURBANCES * FLOATS_PER_HULL * 4)
-	# Two halves of vec4 (surface residue, front, deep air, shallow air).
-	_foam_buffer = context.create_storage_buffer(map_size * map_size * 2 * 16)
-	var motion := context.create_storage_buffer(map_size * map_size * 2 * 16)
+	# Ping-pong pairs of vec2 for residue/front and for horizontal slip.
+	_foam_buffer = context.create_storage_buffer(map_size * map_size * 2 * 8)
+	var motion := context.create_storage_buffer(map_size * map_size * 2 * 8)
 	var surface := context.create_storage_buffer(map_size * map_size * 16)
 	var flow := context.create_storage_buffer(map_size * map_size * 16)
 	feedback_buffer = context.create_storage_buffer(map_size * map_size * 5 * 4)
@@ -148,7 +148,7 @@ func init_gpu(size : int, cell : float) -> void:
 		Vector3i(1, 1, 1), RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT, 1)
 	var usage := RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 	map = context.create_texture(Vector2i(map_size, map_size), RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage, 0, [], mip_count)
-	flow_map = context.create_texture(Vector2i(map_size, map_size), RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage)
+	flow_map = context.create_texture(Vector2i(map_size, map_size), RenderingDevice.DATA_FORMAT_R16G16_SFLOAT, usage)
 	foam_map = context.create_texture(Vector2i(map_size, map_size), RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage, 0, [], mip_count)
 	if context.failed:
 		return
@@ -199,12 +199,12 @@ func init_gpu(size : int, cell : float) -> void:
 	context.compute_list_end()
 
 
-## Moves the window with camera (null keeps it where it is) and simulates delta seconds:
+## Moves the window with the focus (null keeps it where it is) and simulates delta seconds:
 ## the waves and foam of the hulls in disturbances (owner instance id -> GREWaterDisturbance),
 ## on water water_depth meters deep whose surface drifts at drift (m/s, world space).
-func step(delta : float, camera : Camera3D, disturbances : Dictionary, water_depth : float, drift : Vector3,
+func step(delta : float, focus : Node3D, disturbances : Dictionary, water_depth : float, drift : Vector3,
 		disp_a := RID(), disp_b := RID(), cascade_data := PackedByteArray(), cascade_count := 0,
-		whitecap_threshold := 0.28, whitecap_generation := 6.0, wind_speed := 0.0) -> void:
+		generation := 1.0, lifetime := DEFAULT_FOAM_LIFETIME) -> void:
 	assert(context != null and not context.failed, "GREOceanInteraction.step() needs working GPU resources.")
 	if delta <= 0.0:
 		return
@@ -212,8 +212,9 @@ func step(delta : float, camera : Camera3D, disturbances : Dictionary, water_dep
 	if wave_count < 0:
 		return
 	var window_size := map_size * cell_size
-	if camera != null:
-		_window_center = Vector2(camera.global_position.x, camera.global_position.z)
+	if focus != null:
+		var center := focus.global_position
+		_window_center = Vector2(center.x, center.z)
 	@warning_ignore("integer_division")
 	var origin := Vector2i((_window_center / cell_size).floor()) - Vector2i(map_size / 2, map_size / 2)
 	var previous_origin := _origin if _has_origin else origin
@@ -244,9 +245,8 @@ func step(delta : float, camera : Camera3D, disturbances : Dictionary, water_dep
 	# Deposit exactly once per tick, before any local transport substeps.
 	_pipelines[&'foam'].call(context, compute_list, GRERenderingContext.create_push_constant([
 		origin.x, origin.y, previous_origin.x, previous_origin.y, shift.x, shift.y, _foam_read_half, hull_count,
-		cell_size, delta, exp(-delta / FOAM_LIFETIME), FOAM_REACH, CREST_FOAM_SLOPE, CREST_FOAM_RATE, CREST_FOAM_MAX_COVERAGE,
-		_foam_drift.x, _foam_drift.y, foam_sources, int(foam_sources != _last_foam_sources), wave_count, 0.0,
-		whitecap_threshold, whitecap_generation, wind_speed]), [_source_set, _wave_set])
+		cell_size, delta, exp(-delta / maxf(lifetime, 0.2)), FOAM_REACH, CREST_FOAM_SLOPE, CREST_FOAM_RATE, CREST_FOAM_MAX_COVERAGE,
+		_foam_drift.x, _foam_drift.y, foam_sources, int(foam_sources != _last_foam_sources), wave_count, 0.0, generation]), [_source_set, _wave_set])
 	_last_foam_sources = foam_sources
 	_foam_read_half = 1 - _foam_read_half
 	_transport(compute_list, delta)

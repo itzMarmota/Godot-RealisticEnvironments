@@ -71,7 +71,7 @@ func init_gpu(size : int, num_cascades : int) -> void:
 	var num_fft_stages := int(log(map_size) / log(2))
 	# Both output maps carry full mip chains (down to 1x1). Displacement mips let
 	# coarse mesh vertices sample prefiltered waves; normal mips hold mean slope,
-	# mean squared slope and foam, so distant water is filtered and its unresolved
+	# mean squared slope, so distant water is filtered and its unresolved
 	# slope variance becomes roughness in the water shader.
 	mip_count = num_fft_stages + 1
 	mip_steps.clear()

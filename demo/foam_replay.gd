@@ -1,11 +1,12 @@
 extends SceneTree
 ## Fixed-step foam study. Launch with --fixed-fps 60 --script res://demo/foam_replay.gd
-## and append -- stills, -- movie or -- profile. See docs/foam-replay.md.
+## and append -- stills, -- movie, -- compare or -- profile. See docs/foam-replay.md.
 
 const _SCENE := preload("res://demo/ship_water_debug.tscn")
 const _STILLS := [248, 346, 435, 598]
 var _samples := {}
 var _rd : RenderingDevice
+var _tow_distance := 0.0
 
 func _initialize() -> void:
 	_run.call_deferred()
@@ -22,15 +23,25 @@ func _run() -> void:
 		push_error("Expected caravel, rowboat or simple.")
 		quit(1)
 		return
-	if variant not in ["full", "instant", "no-contact", "fallback", "no-foam", "drift", "turn", "stop", "reverse"]:
-		push_error("Expected full, instant, no-contact, fallback, no-foam, drift, turn, stop or reverse.")
+	if variant not in ["full", "wake-only", "no-contact", "fallback", "no-foam", "drift", "turn", "stop", "reverse"]:
+		push_error("Expected full, wake-only, no-contact, fallback, no-foam, drift, turn, stop or reverse.")
 		quit(1)
 		return
-	if _rd == null or mode not in ["movie", "profile", "stills"]:
-		push_error("Foam replay requires Forward+ and a replay mode (movie, profile or stills).")
+	var comparing := mode == "compare"
+	var wind := 10.0
+	if comparing:
+		if args.size() != 4 or variant != "full" or hull != "rowboat" or not args[3].is_valid_int() or int(args[3]) not in [4, 10, 15, 20]:
+			push_error("Use -- compare full rowboat <4|10|15|20> with --fixed-fps 60.")
+			quit(1)
+			return
+		wind = float(args[3])
+	if _rd == null or mode not in ["movie", "profile", "stills", "compare"]:
+		push_error("Foam replay requires Forward+ and a replay mode (movie, profile, stills or compare).")
 		quit(1)
 		return
-	var folder := "res://build/foam/wet/" + variant + "-" + mode
+	var folder := "res://build/foam/shared/" + variant + "-" + mode
+	if comparing:
+		folder = "res://build/foam/calibration/wind-%02d" % int(wind)
 	if hull != "rowboat":
 		folder += "-" + hull
 	if DirAccess.make_dir_recursive_absolute(folder) != OK:
@@ -39,7 +50,7 @@ func _run() -> void:
 		return
 	var scene := _SCENE.instantiate()
 	scene.initial_cruise_speed = 8.0
-	scene.initial_wind_speed = 10.0
+	scene.initial_wind_speed = wind
 	scene.initial_wind_direction = 0.0
 	scene.get_node("WindSystem").wind_speed = scene.initial_wind_speed
 	scene.get_node("WindSystem").wind_direction = 0.0
@@ -49,8 +60,7 @@ func _run() -> void:
 	var travel := -1.0 if variant == "reverse" else 1.0
 	scene._target_speed = travel * scene.initial_cruise_speed
 	scene._ui_layer.hide()
-	# The interactive camera uses wall time. Advance its orbit ourselves so
-	# readbacks and file compression cannot change the next frame's framing.
+	# Drive the view by frame number without interactive camera smoothing.
 	scene.set_process(false)
 	scene.set_process_unhandled_input(false)
 	var water : GREOceanSystem = scene.water
@@ -61,9 +71,18 @@ func _run() -> void:
 		push_error("Foam replay requires water queries and the interaction solver.")
 		quit(1)
 		return
+	if comparing:
+		# A horizontal tow keeps the same ground speed through different
+		# seas. Leave heave, pitch, roll and the heading controller live.
+		if Engine.physics_ticks_per_second != 60:
+			push_error("The comparison requires 60 physics ticks per second.")
+			quit(1)
+			return
+		_tow_distance = -ship.global_position.z
+		physics_frame.connect(_tow.bind(ship, scene.initial_cruise_speed))
 	if variant == "fallback":
 		water.spray_sheet_intensity = 0.0
-	water.set_foam_debug_sources(true, variant != "no-contact", variant != "no-contact", true, true, variant != "instant", variant != "drift")
+	water.set_foam_debug_sources(variant != "wake-only", variant != "no-contact", variant != "no-contact", true, true, variant != "drift")
 	if variant == "no-foam":
 		water.foam_intensity = 0.0
 	var vp := root.get_viewport_rid()
@@ -78,28 +97,53 @@ func _run() -> void:
 		push_error("Cannot write the replay trace in " + folder)
 		quit(1)
 		return
-	trace.store_line("frame,x,y,z,vy,pitch_deg,probe_y,query_age_s")
-	for f in 600:
+	trace.store_line("frame,x,y,z,vy,pitch_deg,probe_y,query_age_s,ground_speed_mps")
+	var previous := ship.global_position
+	var start := Vector3.ZERO
+	for f in (1500 if comparing else 600):
 		if variant == "turn":
 			scene._heading_target = sin(clampf((f - 120.0) / 360.0, 0.0, 1.0) * TAU)
 		elif variant == "stop" and f == 240:
 			scene._target_speed = 0.0
-		var t := smoothstep(252.0, 530.0, float(f))
-		scene._orbit_pitch = lerpf(-0.185, -0.89, t)
-		scene._orbit_distance = lerpf(17.0, 42.0, t) if hull_index == 0 else lerpf(5.7, 26.0, t)
-		scene._orbit_focus_z_bias = travel * lerpf(-0.9, 8.0, t)
-		scene._orbit_yaw = lerpf(1.06, PI - 0.23, smoothstep(186.0, 495.0, float(f)))
-		if travel < 0.0:
-			scene._orbit_yaw += PI
-		scene._smoothed_focus = scene._compute_target_focus()
-		scene._update_orbit_camera(0.0)
+		if comparing:
+			# Fixed world-space view with no wave-driven camera roll or zoom.
+			var focus := Vector3(ship.global_position.x, water.water_level, ship.global_position.z + 6.0)
+			scene.camera.global_position = focus + Vector3(7.0, 13.0, 14.0)
+			scene.camera.look_at(focus, Vector3.UP)
+		else:
+			var t := smoothstep(252.0, 530.0, float(f))
+			scene._orbit_pitch = lerpf(-0.185, -0.89, t)
+			scene._orbit_distance = lerpf(17.0, 42.0, t) if hull_index == 0 else lerpf(5.7, 26.0, t)
+			scene._orbit_focus_z_bias = travel * lerpf(-0.9, 8.0, t)
+			scene._orbit_yaw = lerpf(1.06, PI - 0.23, smoothstep(186.0, 495.0, float(f)))
+			if travel < 0.0:
+				scene._orbit_yaw += PI
+			scene._update_orbit_camera()
 		await RenderingServer.frame_post_draw
 		var result := surface.get_query_result(body)
 		var p := ship.global_position
+		var ground_speed := Vector2(p.x - previous.x, p.z - previous.z).length() * 60.0
+		previous = p
 		var height := body.get_point_depth(p) + p.y
 		if result != null and is_finite(height):
 			trace.store_csv_line(PackedStringArray([str(f), str(p.x), str(p.y), str(p.z), str(ship.linear_velocity.y),
-				str(ship.rotation_degrees.x), str(height), str(surface.get_query_age(result))]))
+				str(ship.rotation_degrees.x), str(height), str(surface.get_query_age(result)), str(ground_speed)]))
+		if comparing and f >= 1200:
+			if f == 1200:
+				start = p
+			if f % 2 == 0 and not _capture(folder + "/frame%03d.jpg" % ((f - 1200) >> 1)):
+				quit(1)
+				return
+			if f in [1200, 1350, 1498] and not _capture(folder + "/sea%04d.png" % f):
+				quit(1)
+				return
+			if f == 1498:
+				var measured := Vector2(p.x - start.x, p.z - start.z).length() * 60.0 / (f - 1200)
+				print("Wind %.0f m/s, measured speed over ground %.4f m/s" % [wind, measured])
+				if not is_finite(measured) or absf(measured - scene.initial_cruise_speed) > 0.005:
+					push_error("Tow speed outside tolerance.")
+					quit(1)
+					return
 		if mode == "profile":
 			if f >= 180:
 				_sample("viewport_ms", RenderingServer.viewport_get_measured_render_time_gpu(vp))
@@ -133,6 +177,15 @@ func _run() -> void:
 		print("%s n=%d median=%.4f p95=%.4f" % [label, values.size(), values[values.size() >> 1], values[ceili(0.95 * values.size()) - 1]])
 	print("Replay complete ", folder, " ", root.size, " ", ship.global_position)
 	quit()
+
+
+func _tow(ship : RigidBody3D, speed : float) -> void:
+	# Correct the small displacement lost to drag on the preceding tick.
+	# Never teleport the hull or overwrite its vertical velocity.
+	_tow_distance += speed / Engine.physics_ticks_per_second
+	var error := Vector2(-ship.global_position.x, -_tow_distance - ship.global_position.z)
+	var tow := error * Engine.physics_ticks_per_second
+	ship.linear_velocity = Vector3(tow.x, ship.linear_velocity.y, tow.y)
 
 
 func _capture(path : String) -> bool:

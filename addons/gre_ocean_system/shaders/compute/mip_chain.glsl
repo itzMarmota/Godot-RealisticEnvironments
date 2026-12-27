@@ -9,7 +9,7 @@
  * filter of the source as level-by-level downsampling.
  *
  * Every channel averages linearly. For normal maps that is mean slope (xy), mean
- * squared slope (z) and foam (w), so z - |xy|^2 is the slope variance inside a
+ * squared slope (z) with w unused, so z - |xy|^2 is the slope variance inside a
  * texel (isotropic LEAN mapping), which the water shader turns into roughness.
  */
 

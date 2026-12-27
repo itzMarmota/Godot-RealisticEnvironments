@@ -19,7 +19,7 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
   exactly once, from long swell to short chop.
 - **GPU wave synthesis.** Compute shaders advance each cascade's spectrum to
   the current time and run an inverse FFT. The output is a displacement map
-  and a normal map (slopes and foam) with full mip chains. Small tiles update
+  and a normal map (slopes and squared slope) with full mip chains. Small tiles update
   more often than large ones, and frames in between blend two FFT results.
 - **Following the wind.** The wind comes from `wind_source_path`, or else from
   the spectrum's own settings. When it changes past a threshold, a new
@@ -39,7 +39,7 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
   queries in a frame go to the GPU in one dispatch. They sample the same
   surface that is drawn and are read back asynchronously.
 - **Interactive waves.** Hulls report themselves to the `GREWaterSurface`
-  (`GREBuoyantBody` does), and a wave simulation around the camera draws the
+  (`GREBuoyantBody` does), and a local simulation draws the
   waves their motion makes: the Kelvin wake (a V of about 19.5° at any speed),
   the bow wave and the rings of a bobbing hull. A hull makes waves only by
   moving relative to the water, so floating with the swell makes none. Every
@@ -49,19 +49,20 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
   (`GREWaterSurface.set_query_wave_response()`, `GREBuoyantBody.wave_response`);
   the water inside the owner's own hull then comes from a rim around it, so a
   hull never feels the water it displaces and nothing builds up.
-- **Whitecaps.** Each FFT band tracks increasing compression near a crest.
-  The band period and local wind control the active front. Slower residue
-  decays with `foam_lifetime`. The two histories move in whole texels with
-  fractional drift applied on display. The lace follows the same current.
+- **Whitecaps.** A world-locked 1024² grid with 1 m cells tracks natural
+  breaking independently of ship interactions. The horizontal Jacobian
+  comes from the four displaced corners of each cell after summing FFT
+  bands. Growing compression near a crest feeds an active front, whose
+  decay produces residue. Both follow the current. The outer ring
+  blends to an analytical approximation for the horizon.
 - **Wake foam.** Waterline inflow, separation, steep wake waves, falling
   sheets and deck runoff entrain air. The nearest ship uses the 3D solver's
   hull and incident water velocities. Other hulls use a moving superellipse.
-  Two drifting fields represent deeper and shallower air. They spread,
-  scatter light below the reflective surface and feed foam as they empty.
-  Surface residue decays with an 8 s time constant. This is a visual model
-  with no pressure or buoyancy feedback.
+  The wake grid carries the active front and longer-lived residue separately
+  from natural whitecaps. Wake residue decays with an 8 s time constant.
+  The foam has no pressure or buoyancy feedback.
 - **Wet foam.** Returning sheets, outflow and hull shear carry horizontal
-  momentum. A drifting grid transports surface foam and submerged air with
+  momentum. A drifting grid transports both wake stages with
   conservative face fluxes. Pressure, cohesion, viscosity and drag shape
   the patches. An approximate alternating circulation at the afterbody
   depends on distance travelled through water, beam and immersion. It
@@ -139,13 +140,16 @@ The sea lies at `water_level`. The node's own transform is ignored.
 | Group | Contents |
 | --- | --- |
 | `water_level` | Height of the still water. |
-| Waves | `spectrum`: wind (used without a wind source), `fetch_length` (the sea stops growing once fully developed), `water_depth`, `swell`, `spread`, `detail`, `displacement_scale` (1 = physical height, as the demo uses), `choppiness`, `wave_skewness` (downwind crest pitch), optional secondary swell (`swell_height`, `swell_direction`, `swell_period`, `swell_spread`), and how fast the sea follows changes. Save one as a `.tres` to reuse a sea state. `cascades` (at most 8): `tile_length`, plus foam (`whitecap`, `foam_generation`, `foam_lifetime`). Use tile lengths that don't divide each other, the largest at least 1.5 times the peak wavelength (the ocean warns otherwise). Retune `whitecap` after changing `displacement_scale`. |
+| Waves | `spectrum`: wind (used without a wind source), `fetch_length` (the sea stops growing once fully developed), `water_depth`, `swell`, `spread`, `detail`, `displacement_scale` (1 = physical height, as the demo uses), `choppiness`, `wave_skewness` (downwind crest pitch), optional secondary swell (`swell_height`, `swell_direction`, `swell_period`, `swell_spread`), and how fast the sea follows changes. Save one as a `.tres` to reuse a sea state. `cascades` (at most 8): `tile_length`, one per band. Use tile lengths that don't divide each other, the largest at least 1.5 times the peak wavelength (the ocean warns otherwise). Retune `whitecap_threshold` after changing `displacement_scale`. |
 | Water | `water_absorption`, `water_scattering`, `water_scattering_anisotropy`: the only source of the water's colour. |
 | Surface | `clear_roughness`, `short_wave_slope_scale` (wind ripples too small to simulate), `normal_scale` (1 = physical slopes). |
-| Foam | `foam_color`, `foam_intensity`, `foam_roughness`, the foam pattern texture and its tile size. Set `foam_intensity` to 0 to hide foam on waves, wakes, decks and spray while keeping the water simulation running. |
+| Foam | `foam_intensity` scales all foam. Zero hides foam while leaving the simulation and fine spray running. `foam_color`, `foam_roughness`, the detail texture and its tile size control appearance. |
+| Natural whitecaps | `whitecap_intensity` scales visible coverage before blending with wakes. Breaking starts at `whitecap_threshold` (default 0.33). `whitecap_generation` scales production and `whitecap_lifetime` sets the residue decay time (6 s). |
+| Ship wakes | `wake_foam_intensity` scales visible wake coverage. Set `wake_foam_generation` to 0 to stop new deposits while the existing wake moves and decays. `wake_foam_lifetime` is the time for isolated residue to drop to 1/e (8 s). |
+| Sheets and decks | `sheet_aeration` and `deck_foam_intensity` scale visible entrained air in the 3D sheets and foam on the deck. Neither changes deposits on re-entry. The base of the sheet still matches the sea surface. |
 | Sky | `sky_source_path`, reflection strength and F0, the sun's highlight; **Manual Sky** values for when there is no sky source. |
 | Reflections | `reflection_mode`: `SKY_ONLY`, `SCREEN_SPACE` or `PLANAR` (default), plus the planar reflection's resolution and clipping. Render layer 20 (`reflection_water_layer`) is reserved for the water. |
-| Interactive Waves | `interaction_map_size` (Off, 256, 512 or 1024 cells) and `interaction_cell_size` (default 0.25 m): together the window around the camera where hulls make waves (512 × 0.25 m = 128 m). The window is centred on the camera (turning the camera changes nothing) and fades out at its edge. `deck_water_intensity` (1 = physical, 0 = off while keeping 3D hull ocean-wave masking) scales purely visual green-water overtopping and deck sloshing on concave ship decks, and `deck_water_lifetime` (default 6 s; 0 = gunwale/scupper outflow only) sets how quickly pooled deck water drains. `spray_sheet_intensity` (1 = physical, 0 = off) scales the local Narrow-Band GPU MLS-MPM 3D fluid simulation around the closest ship. `fine_spray_intensity` (default 1) controls mist and fine droplet opacity independently of foam. Set it to 0 to hide them, or set `spray_sheet_intensity` to 0 to stop the entire 3D simulation. |
+| Interactive Waves | `interaction_map_size` (Off, 256, 512 or 1024 cells) and `interaction_cell_size` (default 0.25 m): together they set the size of the wave and wake window (512 × 0.25 m = 128 m). It fades at the edges. Leave `interaction_focus_path` empty to follow the active camera. For an orbit camera, set it to the tracked hull or camera pivot so the lens can swing around without clearing the wake. `deck_water_intensity` (1 = physical, 0 = off while keeping 3D hull ocean-wave masking) scales purely visual green-water overtopping and deck sloshing on concave ship decks, and `deck_water_lifetime` (default 6 s; 0 = gunwale/scupper outflow only) sets how quickly pooled deck water drains. `spray_sheet_intensity` (1 = physical, 0 = off) scales the local Narrow-Band GPU MLS-MPM 3D fluid simulation around the closest ship. `fine_spray_intensity` (default 1) controls mist and fine droplet opacity independently of foam. Set it to 0 to hide them, or set `spray_sheet_intensity` to 0 to stop the entire 3D simulation. |
 | Quality | `shader_quality` (`LOW`, `MEDIUM`, `HIGH`), `simulation_map_size` (128–1024), `max_wave_phase_step`, `fragment_cascade_limit`, `use_bicubic_normals`, `mesh_base_cell_size`. |
 | Material | `water_material`: the template the ocean copies. The ocean renders with a private duplicate. |
 
@@ -159,22 +163,22 @@ normals and depth (`fluid_mode` 0–4). Mode 5 isolates the rear sheet. Mode 6
 marks a single layer in cyan and overlap in gold. Mode 1 shows fine droplets
 in orange and mist in white. Modes 2–6 hide these tracers.
 
-Use `set_foam_debug_sources(whitecaps, entry, separation, crests, deposits, delayed_rise, wet_transport)`
+Use `set_foam_debug_sources(whitecaps, entry, separation, crests, deposits, wet_transport)`
 to isolate natural whitecaps, incident flow, separation, steep wake crests
-and returning liquid. Turning off delayed rise releases the air immediately.
-Disable wet transport to keep drift and air diffusion alone. All seven
-default to true. Changing the last six resets the wake, flow and air
-on the next tick. Hiding whitecaps only affects drawing.
+and returning liquid. Disable wet transport for mean drift only. All six
+default to true. Changing the last five resets wake foam and flow on the
+next tick. Hiding whitecaps only affects drawing.
 
 | Water view | Meaning |
 | --- | --- |
+| 18 | Wake coverage alone |
 | 19 | Natural whitecaps before intensity and detail |
-| 20 / 21 / 22 | Active front, exposed residue, entrained air this tick at 12× |
+| 20 / 21 / 22 | Active front, exposed residue, new wake foam this tick at 12× |
 | 23 / 24 / 11 | Target area, filtered area, weight after opacity |
 | 25 | Horizontal FFT orbital velocity without drift. Red and green encode X and Z from −2 to +2 m/s, blue reaches full at 2 m/s. |
-| 26 | Natural foam generated per cascade update, before accumulation, shown at 12× |
-| 27 | Total submerged air before release |
-| 28 | Residual horizontal flow. Red and green indicate X/Z direction. Brightness scales with speed. |
+| 26 | Summed macro-band compression for shading |
+| 27 | Resolved active front within the visible foam mask |
+| 28 | Pattern velocity from natural and wake flow. Red and green indicate X/Z direction. Brightness scales with speed. |
 | 29 | Signed horizontal curl. Orange and blue show opposite rotations. |
 
 ### Water queries
@@ -217,7 +221,7 @@ frame.
   (`underwater_storm_churn`, `underwater_churn_wind`); seen from above the water looks
   the same.
 - One ocean per world, with one depth for the whole sea (no shores).
-- Hulls make waves only inside the window around the camera (about 64 m each
+- Hulls make waves only inside the interaction window (about 64 m each
   way by default), at most 16 at once (the nearest). A battleship's long wake
   needs a coarser second window, which is not there yet.
 - Only the drawing is curved. Queries and reflections treat the sea as flat.

@@ -6,9 +6,9 @@ Calibrate visible foam area first. Then change whitecap formation and wake trans
 
 ## Implementation status
 
-P0, P1, P2, P3.1 and P3.2 have been implemented. See [replay and validation](foam-replay.md) for the current controls and results. The baseline and original plan below record the pre-change behavior. P2 detects growing compression per band. A combined-displacement reference and full patch tracking remain validation work. P3.1 replaces footprint filling with waterline flux and discrete landings. P3.2 uses two depth classes of submerged air with diffusion, exchange and optical scattering. The rates are visual approximations.
+F0–F2 supersede the per-band whitecaps and two submerged air populations in the original P2–P3 plan below. Natural breaking is now evaluated on one displaced grid. The wake retains the P3.3–P3.4 conservative film and approximate stern vortices. Both use an active front and residue, rendered with a shared nested mask. See [replay and validation](foam-replay.md). The P4 wave response work is independent.
 
-P3.3 and P3.4 now use a wet film with conservative transport, separate velocity and material offset, and tangent projection against the displaced sea. Resolved shear is supplemented by an approximate model of alternating stern vortices. See the replay guide for tests and remaining limitations. P4 remains independent of foam. Full 3D bubble coupling is an optional later experiment.
+F2.5 raises the default breaking threshold from 0.28 to 0.33. Natural foam, wake, sheet aeration and deck foam have separate appearance controls. Wake generation and residue lifetime can be tuned independently. The replay compares four winds at 8 m/s over ground.
 
 ## Baseline
 

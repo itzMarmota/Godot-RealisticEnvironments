@@ -50,7 +50,7 @@ const DEBUG_MODES := [
 		"ocean": 0,
 		"deck": 0,
 		"fluid": 0,
-		"legend": "Set Foam and Fine Spray to 0 to inspect the water sheets alone.",
+		"legend": "Set Global Foam and Fine Spray to 0 to inspect the water sheets alone.",
 	},
 	{
 		"name": "All Sim X-Ray",
@@ -130,8 +130,8 @@ const DEBUG_MODES := [
 		"legend": "Cyan = one layer. Gold = two layers in front of opaque geometry.",
 	},
 	{"name": "Foam Weight", "ocean": 11, "legend": "Final foam weight after opacity."},
-	{"name": "Wake Foam", "ocean": 18, "legend": "Combined interaction foam before detail."},
-	{"name": "Whitecaps (1km)", "ocean": 19, "legend": "1 km world-space far whitecap clipmap + horizon fallback."},
+	{"name": "Wake Foam", "ocean": 18, "legend": "Wake coverage only, before detail."},
+	{"name": "Whitecaps (1km)", "ocean": 19, "legend": "Shared natural whitecaps + horizon fallback."},
 	{"name": "Stage A Front", "ocean": 20, "legend": "Active breaking crests and bow rollers (Stage A)."},
 	{"name": "Stage B Residue", "ocean": 21, "legend": "Exposed residual foam after subtracting Stage A."},
 	{"name": "Wake Sources", "ocean": 22, "legend": "New near-window foam sources this tick at 12x."},
@@ -140,11 +140,11 @@ const DEBUG_MODES := [
 	{"name": "Stage A Mask", "ocean": 27, "legend": "Resolved Stage A thick breaking mask (drives micro-normal & SSS)."},
 	{"name": "Target Area", "ocean": 23, "legend": "Combined coverage including the intensity control."},
 	{"name": "Filtered Area", "ocean": 24, "legend": "Area after dual-phase detail filtering, before opacity."},
-	{"name": "Compression", "ocean": 26, "legend": "Combined macro wave compression (1 - J): red crests, green troughs."},
+	{"name": "Compression", "ocean": 26, "legend": "Sum of macro-band compression: red crests, green troughs."},
 	{"name": "Orbital Flow", "ocean": 25, "legend": "FFT velocity at rest coordinates. R/G show X/Z from -2 to 2 m/s. Blue shows speed."},
 ]
 
-@export var initial_wind_speed := 15.0
+@export var initial_wind_speed := 10.0
 @export var initial_wind_direction := 180.0
 @export var initial_cruise_speed := 5.5
 @export var move_speed := 14.0
@@ -169,7 +169,7 @@ var _orbit_yaw := 0.62
 var _orbit_pitch := -0.26
 var _orbit_distance := 16.5
 var _orbit_focus_z_bias := -1.5
-var _smoothed_focus := Vector3.ZERO
+var _focus_height := 0.0
 var _mouse_look := false
 var _free_yaw := 0.0
 var _free_pitch := 0.0
@@ -179,7 +179,6 @@ var _heading_target := 0.0
 var _target_speed := 5.5
 var _saved_time_scale := 1.0
 var _is_paused := false
-var _last_real_msec := 0
 
 var _ui_layer : CanvasLayer
 var _panel : PanelContainer
@@ -207,10 +206,7 @@ var _probe_check : CheckBox
 
 
 func _ready() -> void:
-	if Engine.is_editor_hint():
-		return
 	process_mode = Node.PROCESS_MODE_ALWAYS
-	_last_real_msec = Time.get_ticks_msec()
 	_target_speed = initial_cruise_speed
 
 	# Keep simulation nodes pausable while this controller + UI stay live for frame inspection.
@@ -230,35 +226,25 @@ func _ready() -> void:
 	_build_ui()
 	_apply_debug_mode(0)
 	_spawn_ship(0)
-	_apply_camera_preset(0)
 	camera.current = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 
 
 func _exit_tree() -> void:
 	Engine.time_scale = 1.0
-	if get_tree() != null:
-		get_tree().paused = false
+	get_tree().paused = false
 
 
-func _process(_delta : float) -> void:
-	if Engine.is_editor_hint():
-		return
-	var now_msec := Time.get_ticks_msec()
-	var real_delta := clampf(float(now_msec - _last_real_msec) * 0.001, 0.0, 0.1)
-	_last_real_msec = now_msec
-
+func _process(delta : float) -> void:
 	if _free_camera:
-		_update_free_camera(real_delta)
+		_update_free_camera(delta / _saved_time_scale)
 	else:
-		_update_orbit_camera(real_delta)
+		_update_orbit_camera(delta)
 	_update_telemetry()
 
 
-func _physics_process(delta : float) -> void:
-	if Engine.is_editor_hint() or _is_paused or not is_instance_valid(_ship):
-		return
-	if not _auto_cruise:
+func _physics_process(_delta : float) -> void:
+	if _is_paused or not _auto_cruise or not is_instance_valid(_ship):
 		return
 	# Drive the ship along -Z (head seas at 0 degrees, following seas at 180)
 	# without clamping pitch or roll so slamming and overtopping behave physically.
@@ -269,8 +255,7 @@ func _physics_process(delta : float) -> void:
 	else:
 		forward_horiz = forward_horiz.normalized()
 
-	var horiz_vel := Vector3(_ship.linear_velocity.x, 0.0, _ship.linear_velocity.z)
-	var forward_speed := horiz_vel.dot(forward_horiz)
+	var forward_speed := _ship.linear_velocity.dot(forward_horiz)
 	var accel := clampf((_target_speed - forward_speed) * 2.2, -4.0, 5.0)
 	_ship.apply_central_force(forward_horiz * (accel * _ship.mass))
 
@@ -282,18 +267,8 @@ func _physics_process(delta : float) -> void:
 	var inertia_y := _ship.inertia.y if _ship.inertia.y > 0.1 else _ship.mass * 12.0
 	_ship.apply_torque(Vector3(0.0, yaw_accel * inertia_y, 0.0))
 
-	# Keep ship near world origin for clean debugging if it travels far.
-	if _ship.global_position.length() > 600.0:
-		var offset := Vector3(_ship.global_position.x, 0.0, _ship.global_position.z)
-		_ship.global_position -= offset
-		_smoothed_focus -= offset
-		camera.global_position -= offset
-	var _unused_delta := delta
-
 
 func _unhandled_input(event : InputEvent) -> void:
-	if Engine.is_editor_hint():
-		return
 	if event.is_action_pressed(&"toggle_debug_ui"):
 		ocean_debug_panel.toggle_panel_visible()
 		return
@@ -359,41 +334,28 @@ func _unhandled_input(event : InputEvent) -> void:
 
 
 func _spawn_ship(index : int) -> void:
-	_ship_index = clampi(index, 0, SHIP_PRESETS.size() - 1)
-	if is_instance_valid(_ship):
-		_ship.queue_free()
-		_ship = null
-		_buoyant = null
-
-	var preset : Dictionary = SHIP_PRESETS[_ship_index]
+	var preset : Dictionary = SHIP_PRESETS[index]
 	var scene : PackedScene = preset["scene"]
 	var instance := scene.instantiate()
-	ship_anchor.add_child(instance)
-	if instance is RigidBody3D:
-		_ship = instance
-		if &"player_controlled" in _ship:
-			_ship.set(&"player_controlled", false)
-		_ship.global_transform = Transform3D(Basis.IDENTITY, Vector3(0.0, 0.5, 0.0))
-		_buoyant = _find_buoyant_body(_ship)
-		if _buoyant != null:
-			_buoyant.debug_enabled = _probe_check.button_pressed
-		# Hide floating combat/health UI if present on dev boat template.
-		var hitboxes := _ship.get_node_or_null("Hitboxes")
-		if hitboxes != null and &"debug_ui_enabled" in hitboxes:
-			hitboxes.set(&"debug_ui_enabled", false)
-		_smoothed_focus = _compute_target_focus()
+	if not instance is RigidBody3D or not instance.get_node_or_null("BuoyantBody") is GREBuoyantBody:
+		push_error("Ship preset %s requires a RigidBody3D with a BuoyantBody child." % preset["name"])
+		instance.free()
+		return
+	if is_instance_valid(_ship):
+		_ship.queue_free()
+	_ship_index = index
+	_ship = instance
+	if &"player_controlled" in _ship:
+		_ship.set(&"player_controlled", false)
+	_ship.position = Vector3(0.0, 0.5, 0.0)
+	ship_anchor.add_child(_ship)
+	_buoyant = _ship.get_node("BuoyantBody")
+	_buoyant.debug_enabled = _probe_check.button_pressed
+	var hitboxes := _ship.get_node_or_null("Hitboxes")
+	if hitboxes != null and &"debug_ui_enabled" in hitboxes:
+		hitboxes.set(&"debug_ui_enabled", false)
 	_refresh_ship_buttons()
 	_apply_camera_preset(_camera_preset_index)
-
-
-func _find_buoyant_body(root : Node) -> GREBuoyantBody:
-	if root is GREBuoyantBody:
-		return root
-	for child in root.get_children():
-		var found := _find_buoyant_body(child)
-		if found != null:
-			return found
-	return null
 
 
 func _reset_ship() -> void:
@@ -402,7 +364,8 @@ func _reset_ship() -> void:
 	_ship.linear_velocity = Vector3.ZERO
 	_ship.angular_velocity = Vector3.ZERO
 	_ship.global_transform = Transform3D(Basis.IDENTITY, Vector3(0.0, 0.5, 0.0))
-	_smoothed_focus = _compute_target_focus()
+	if not _free_camera:
+		_update_orbit_camera()
 
 
 func _trigger_bow_drop() -> void:
@@ -418,22 +381,13 @@ func _trigger_bow_drop() -> void:
 	_ship.angular_velocity += ship_basis.x * (-pitch_rate)
 
 
-func _compute_target_focus() -> Vector3:
-	if not is_instance_valid(_ship):
-		return Vector3.ZERO
-	var preset : Dictionary = SHIP_PRESETS[_ship_index]
-	var local_offset : Vector3 = preset["focus_offset"] + Vector3(0.0, 0.0, _orbit_focus_z_bias)
-	var ship_basis := _ship.global_transform.basis
-	var yaw_basis := Basis(Vector3.UP, atan2(-ship_basis.z.x, -ship_basis.z.z) + PI)
-	var pos := _ship.global_position
-	return Vector3(pos.x, pos.y * 0.35 + water.water_level * 0.65, pos.z) + yaw_basis * local_offset
-
-
 func _apply_camera_preset(index : int) -> void:
 	_camera_preset_index = clampi(index, 0, CAMERA_PRESETS.size() - 1)
 	var cam_preset : Dictionary = CAMERA_PRESETS[_camera_preset_index]
 	var ship_preset : Dictionary = SHIP_PRESETS[_ship_index]
 	_free_camera = cam_preset["free"]
+	# The lens can orbit farther than the half-width of the wake grid.
+	water.interaction_focus_path = NodePath() if _free_camera or not is_instance_valid(_ship) else water.get_path_to(_ship)
 	if _free_camera:
 		_free_yaw = camera.rotation.y
 		_free_pitch = camera.rotation.x
@@ -442,29 +396,26 @@ func _apply_camera_preset(index : int) -> void:
 		_orbit_pitch = cam_preset["pitch"]
 		_orbit_distance = float(ship_preset["orbit_distance"]) * float(cam_preset["dist_scale"])
 		_orbit_focus_z_bias = float(cam_preset["focus_z_bias"])
-		_smoothed_focus = _compute_target_focus()
-		_update_orbit_camera(1.0)
+		_update_orbit_camera()
 	_refresh_camera_buttons()
 
 
-func _update_orbit_camera(real_delta : float) -> void:
+# Follow the same horizontal pose the hull renders at, including on frames
+# without a physics tick. Only heave needs damping. Zero snaps for presets/replay.
+func _update_orbit_camera(delta := 0.0) -> void:
 	if not is_instance_valid(_ship):
 		return
-	var target_focus := _compute_target_focus()
-	var smooth := 1.0 - exp(-8.0 * real_delta)
-	_smoothed_focus = _smoothed_focus.lerp(target_focus, smooth)
-
-	var ship_basis := _ship.global_transform.basis
-	var ship_yaw := atan2(-ship_basis.z.x, -ship_basis.z.z)
-	var world_yaw := ship_yaw + _orbit_yaw
-	var cos_pitch := cos(_orbit_pitch)
-	var offset := Vector3(
-		sin(world_yaw) * cos_pitch,
-		-sin(_orbit_pitch),
-		cos(world_yaw) * cos_pitch
-	) * _orbit_distance
-	camera.global_position = _smoothed_focus + offset
-	camera.look_at(_smoothed_focus, Vector3.UP)
+	var pose := _ship.global_transform
+	var yaw := atan2(pose.basis.z.x, pose.basis.z.z)
+	var local_focus : Vector3 = SHIP_PRESETS[_ship_index]["focus_offset"]
+	local_focus.z += _orbit_focus_z_bias
+	var focus := pose.origin + local_focus.rotated(Vector3.UP, yaw)
+	var height := lerpf(water.water_level, pose.origin.y, 0.35) + local_focus.y
+	_focus_height = lerpf(_focus_height, height, 1.0 - exp(-8.0 * delta)) if delta > 0.0 else height
+	focus.y = _focus_height
+	var direction := Vector3.FORWARD.rotated(Vector3.RIGHT, -_orbit_pitch).rotated(Vector3.UP, yaw + _orbit_yaw)
+	camera.global_position = focus + direction * _orbit_distance
+	camera.look_at(focus, Vector3.UP)
 
 
 func _update_free_camera(real_delta : float) -> void:
@@ -491,8 +442,7 @@ func _update_free_camera(real_delta : float) -> void:
 func _set_paused(paused : bool) -> void:
 	_is_paused = paused
 	get_tree().paused = _is_paused
-	if _pause_button != null:
-		_pause_button.text = "Resume (Space)" if _is_paused else "Pause (Space)"
+	_pause_button.text = "Resume (Space)" if _is_paused else "Pause (Space)"
 
 
 func _set_time_scale(scale_value : float) -> void:
@@ -504,8 +454,6 @@ func _set_time_scale(scale_value : float) -> void:
 
 
 func _update_telemetry() -> void:
-	if _telemetry_label == null:
-		return
 	var fps := Engine.get_frames_per_second()
 	if not is_instance_valid(_ship):
 		_telemetry_label.text = "FPS: %d" % fps
@@ -665,13 +613,13 @@ func _build_ui() -> void:
 	)
 	root_box.add_child(_interaction_check)
 
-	var foam_widgets := _add_slider(root_box, "Foam", 0.0, 4.0, 0.05, water.foam_intensity, "")
-	var foam_slider : HSlider = foam_widgets[0]
-	var foam_value : Label = foam_widgets[1]
-	foam_slider.value_changed.connect(func(v : float) -> void:
-		water.foam_intensity = v
-		foam_value.text = "%.2f" % v
-	)
+	_add_foam_control(root_box, "Global Foam", &"foam_intensity")
+	_add_foam_control(root_box, "Whitecaps", &"whitecap_intensity")
+	_add_foam_control(root_box, "Wake Foam", &"wake_foam_intensity")
+	_add_foam_control(root_box, "Wake Generation", &"wake_foam_generation")
+	_add_foam_control(root_box, "Wake Lifetime", &"wake_foam_lifetime", true)
+	_add_foam_control(root_box, "Sheet Aeration", &"sheet_aeration")
+	_add_foam_control(root_box, "Deck Foam", &"deck_foam_intensity")
 
 	var deck_widgets := _add_slider(root_box, "Deck Water", 0.0, 2.5, 0.05, water.deck_water_intensity, "")
 	_deck_slider = deck_widgets[0]
@@ -764,7 +712,18 @@ func _build_ui() -> void:
 
 func _apply_foam_sources(_pressed : bool) -> void:
 	water.set_foam_debug_sources(_foam_checks[0].button_pressed, _foam_checks[1].button_pressed,
-		_foam_checks[2].button_pressed, _foam_checks[3].button_pressed, _foam_checks[4].button_pressed, true, _foam_checks[5].button_pressed)
+		_foam_checks[2].button_pressed, _foam_checks[3].button_pressed, _foam_checks[4].button_pressed, _foam_checks[5].button_pressed)
+
+
+func _add_foam_control(parent : VBoxContainer, caption : String, key : StringName, seconds := false) -> void:
+	var widgets := _add_slider(parent, caption, 0.2 if seconds else 0.0, 30.0 if seconds else 4.0,
+		0.1 if seconds else 0.05, water.get(key), "s" if seconds else "")
+	var slider : HSlider = widgets[0]
+	var readout : Label = widgets[1]
+	slider.value_changed.connect(func(value : float) -> void:
+		water.set(key, value)
+		readout.text = ("%.1f s" if seconds else "%.2f") % value
+	)
 
 
 func _add_slider(parent : VBoxContainer, label_text : String, min_v : float, max_v : float, step_v : float, init_v : float, unit : String) -> Array:
@@ -812,8 +771,7 @@ func _apply_debug_mode(index : int) -> void:
 	var fluid_view : int = mode.get("fluid", 0)
 	water.get_water_material().set_shader_parameter(&"water_debug_view", ocean_view)
 	water.set_interaction_debug_view(deck_view, fluid_view)
-	if _debug_legend_label != null:
-		_debug_legend_label.text = mode["legend"]
+	_debug_legend_label.text = mode["legend"]
 	for i in _debug_buttons.size():
 		_debug_buttons[i].modulate = Color(1.0, 0.82, 0.35) if i == _debug_mode_index else Color.WHITE
 

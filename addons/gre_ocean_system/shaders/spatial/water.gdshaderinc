@@ -211,7 +211,7 @@ uniform int num_cascades = 0;
 // Displacement maps carry mip chains: coarse vertices read prefiltered waves.
 uniform sampler2DArray displacements_a : filter_linear_mipmap, repeat_enable; // Each layer represents one wave cascade.
 uniform sampler2DArray displacements_b : filter_linear_mipmap, repeat_enable;
-// Normal maps: xy mean slope, z mean squared slope, w foam; full mip chain (mip_chain.glsl).
+// Normal maps: xy mean slope, z mean squared slope, w unused; full mip chain (mip_chain.glsl).
 uniform sampler2DArray normals_a : hint_normal, filter_linear_mipmap, repeat_enable;
 uniform sampler2DArray normals_b : hint_normal, filter_linear_mipmap, repeat_enable;
 // Variance maps: (sx^2, sz^2, sx*sz, 0) for 2x2 anisotropic LEAN slope covariance.
@@ -223,7 +223,7 @@ uniform vec4 wave_frame_blends[MAX_CASCADES]; // x: weight of map B (GREOceanSys
 // (height, slope x, slope z, squared slope) at rest positions, full mips.
 uniform bool interaction_enabled = false;
 uniform sampler2D interaction_map : filter_linear_mipmap_anisotropic, repeat_enable;
-// The foam hulls churn up, on the same window: combined, active, submerged air, source; its foam lies
+// The foam hulls churn up, on the same window: coverage, active, unused, source; its foam lies
 // interaction_foam_offset (m) past the cells (the drift within a cell), so it moves
 // smoothly (GREOceanInteraction.get_foam_offset()).
 uniform sampler2D interaction_foam_map : filter_linear_mipmap_anisotropic, repeat_enable;
@@ -232,14 +232,9 @@ uniform sampler2D interaction_foam_map : filter_linear_mipmap_anisotropic, repea
 uniform sampler2D interaction_flow_map : filter_linear, repeat_enable;
 uniform vec2 interaction_foam_offset = vec2(0.0);
 uniform vec4 interaction_window = vec4(0.0, 0.0, 1.0, 1.0); // centre x, z, half size (m), 1 / size (1/m)
-// World-space 1 km far whitecap clipmap: (total coverage, active front, flow_vx, flow_vz).
-uniform bool whitecap_enabled = false;
-uniform sampler2D whitecap_map : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform vec4 whitecap_window = vec4(0.0, 0.0, 1.0, 1.0);
-uniform vec2 whitecap_foam_offset = vec2(0.0);
-uniform float foam_flow_time = 0.0;
+uniform float foam_whitecap_generation = 6.0;
 uniform float foam_wind_speed = 0.0;
-uniform float foam_whitecap_threshold = 0.28;
+uniform float foam_whitecap_threshold = 0.33;
 
 // 3D ship hull cavity masks (GREOceanDeckWater): discards unperturbed open-ocean fragments
 // inside a ship's 3D hull shell above its outer keel so waves never slice horizontally
@@ -1375,36 +1370,17 @@ void fragment() {
 		interaction *= near_fade;
 		wake_foam = textureGrad(interaction_foam_map, (UV - interaction_foam_offset) * scale, uv_dx * scale, uv_dy * scale);
 	}
-	// Far 1 km world-space whitecap clipmap + horizon analytical fallback (>1 km).
-	float far_cov = 0.0;
-	float far_front = 0.0;
-	vec2 far_flow = vec2(0.0);
-	if (show_whitecaps) {
-		float horizon_wc = saturate((wave_compression - foam_whitecap_threshold) * 1.55) * smoothstep(3.0, 12.0, foam_wind_speed) * 0.60;
-		if (whitecap_enabled) {
-			vec2 wc_off = abs(UV - whitecap_window.xy) / max(whitecap_window.z, 1e-4);
-			float wc_fade = 1.0 - smoothstep(0.80, 1.0, max(wc_off.x, wc_off.y));
-			float wc_scale = whitecap_window.w;
-			vec4 wc_sample = textureGrad(whitecap_map, (UV - whitecap_foam_offset) * wc_scale, uv_dx * wc_scale, uv_dy * wc_scale);
-			far_cov = mix(horizon_wc, wc_sample.r, wc_fade);
-			far_front = wc_sample.g * wc_fade;
-			far_flow = wc_sample.ba * wc_fade;
-		} else {
-			far_cov = horizon_wc;
-		}
-	}
-	float natural_foam = far_cov;
-	vec4 local_flow = vec4(0.0);
+	float horizon_wc = saturate((wave_compression - foam_whitecap_threshold) * 1.55)
+		* smoothstep(3.0, 12.0, foam_wind_speed) * 0.60 * clamp(foam_whitecap_generation / 6.0, 0.0, 1.0);
+	vec4 natural = natural_whitecaps(UV, uv_dx, uv_dy, horizon_wc);
+	vec2 local_flow = vec2(0.0);
 	vec2 flow_uv = (UV - interaction_foam_offset) * interaction_window.w;
-	if (interaction_enabled && (wake_foam.r > 0.0001 || water_debug_view >= 28)) {
-		local_flow = textureLod(interaction_flow_map, flow_uv, 0.0);
+	if (interaction_enabled && (wake_foam.r * near_fade > 0.0001 || water_debug_view >= 28)) {
+		local_flow = textureLod(interaction_flow_map, flow_uv, 0.0).xy;
 	}
-	// Seamless handoff between the 128 m unified near wet-foam window and the 1 km far whitecap ring.
-	float combined_cov = mix(far_cov, wake_foam.r, near_fade);
-	float combined_front = mix(far_front, wake_foam.g, near_fade);
-	vec2 foam_vel = mix(far_flow, local_flow.xy, near_fade);
-	float foam_coverage = saturate(combined_cov * foam_intensity);
-	float stage_a = saturate(combined_front * foam_intensity);
+	vec4 combined = surface_foam(natural, wake_foam.rg * near_fade, local_flow);
+	float foam_coverage = saturate(combined.r * foam_intensity);
+	float stage_a = saturate(combined.g * foam_intensity);
 	if (num_cascades > 0 || interaction_enabled) {
 		gradient *= normal_scale;
 		slope_cov *= normal_scale * normal_scale;
@@ -1412,11 +1388,9 @@ void fragment() {
 		world_normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
 	}
 	float detail_lod = log2(max(footprint_major * float(textureSize(foam_detail, 0).x) / max(foam_detail_tile_size, 0.01), 1.0));
-	float revealed_residue = foam_area_flow(UV, detail_lod, foam_coverage, foam_vel, foam_flow_time);
-	float revealed_active = foam_area_flow(UV * 1.15 + vec2(0.19, 0.43), detail_lod, stage_a, foam_vel * 1.2, foam_flow_time);
-	float revealed_foam = max(revealed_residue, revealed_active);
-	foam_factor = revealed_foam * foam_opacity(foam_coverage, stage_a);
-	foam_active = saturate(revealed_active * smoothstep(0.04, 0.50, stage_a));
+	vec2 revealed = foam_area_flow(UV, detail_lod, vec2(foam_coverage, stage_a), combined.ba);
+	foam_factor = revealed.x * foam_opacity(foam_coverage, stage_a);
+	foam_active = saturate(revealed.y * smoothstep(0.04, 0.50, stage_a));
 	// Perturb lighting normal with high-frequency foam relief (strongest on thick Stage A crests).
 	vec2 foam_bump = foam_micro_normal(UV, detail_lod, foam_active * 0.44 + foam_factor * 0.14);
 	world_normal = normalize(world_normal + vec3(foam_bump.x, 0.0, foam_bump.y));
@@ -1697,17 +1671,17 @@ void fragment() {
 		} else if (water_debug_view == 18) {
 			debug_color = vec3(wake_foam.r * near_fade);
 		} else if (water_debug_view == 19) {
-			debug_color = vec3(natural_foam);
+			debug_color = vec3(natural.r);
 		} else if (water_debug_view == 20) {
-			debug_color = vec3(combined_front); // active Stage A white water
+			debug_color = vec3(combined.g); // active Stage A white water
 		} else if (water_debug_view == 21) {
-			debug_color = vec3(max(combined_cov - combined_front, 0.0)); // exposed Stage B residue
+			debug_color = vec3(max(combined.r - combined.g, 0.0)); // exposed Stage B residue
 		} else if (water_debug_view == 22) {
 			debug_color = vec3(saturate(12.0 * wake_foam.a * near_fade)); // entrained this tick
 		} else if (water_debug_view == 23) {
 			debug_color = vec3(foam_coverage);
 		} else if (water_debug_view == 24) {
-			debug_color = vec3(revealed_foam);
+			debug_color = vec3(revealed.x);
 		} else if (water_debug_view == 25) {
 			// FFT orbital velocity, before the mean drift. Match the query A/B clock.
 			vec2 flow = vec2(0.0);
@@ -1727,8 +1701,8 @@ void fragment() {
 		} else if (water_debug_view == 27) {
 			debug_color = vec3(foam_active);
 		} else if (water_debug_view == 28) {
-			float speed = length(foam_vel);
-			debug_color = vec3(0.5 + 0.5 * foam_vel / max(speed, 0.001), 1.0) * saturate(0.65 * speed);
+			float speed = length(combined.ba);
+			debug_color = vec3(0.5 + 0.5 * combined.ba / max(speed, 0.001), 1.0) * saturate(0.65 * speed);
 		} else if (water_debug_view == 29 && interaction_enabled) {
 			float step_uv = 1.0 / float(textureSize(interaction_flow_map, 0).x);
 			vec2 x = vec2(step_uv, 0.0);

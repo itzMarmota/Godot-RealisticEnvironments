@@ -219,11 +219,18 @@ func _add_ocean_controls(parent : VBoxContainer) -> void:
 			water.foam_roughness = value
 	)
 
-	var foam_intensity := _add_float_row(parent, "Foam Intensity", "Multiplies whitecap, wake, spray and deck foam coverage.", 0.0, 4.0, 0.01, true)
+	var foam_intensity := _add_float_row(parent, "Global Foam", "Multiplies whitecap, wake, spray and deck foam coverage.", 0.0, 4.0, 0.01, true)
 	foam_intensity.value_changed.connect(func(value : float) -> void:
 		if not _is_syncing and water:
 			water.foam_intensity = value
 	)
+
+	_add_foam_row(parent, &"whitecap_intensity", "Whitecaps", "Natural coverage before merging with wakes.")
+	_add_foam_row(parent, &"wake_foam_intensity", "Wake Foam", "Wake coverage before merging with whitecaps.")
+	_add_foam_row(parent, &"wake_foam_generation", "Wake Generation", "Scales new wake deposits. Existing foam still decays.")
+	_add_foam_row(parent, &"wake_foam_lifetime", "Wake Lifetime (s)", "Seconds until wake residue decays to 1/e.", true)
+	_add_foam_row(parent, &"sheet_aeration", "Sheet Aeration", "Entrained air visible in 3D water sheets.")
+	_add_foam_row(parent, &"deck_foam_intensity", "Deck Foam", "Visible foam in deck water.")
 
 	var whitecap_threshold := _add_float_row(parent, "Whitecap Threshold", "Combined horizontal compression (1 - J) above which natural crests break into whitecaps.", 0.0, 1.5, 0.01, false)
 	whitecap_threshold.name = "WhitecapThreshold"
@@ -474,7 +481,7 @@ func _add_cascade_tabs(parent : VBoxContainer) -> void:
 	_add_bound_param(spectrum_tab, "Swell", "Modifies waves to clump in a more elongated, parallel manner.", spectrum.swell, 0.0, 2.0, 0.01, func(value : float) -> void: spectrum.swell = value)
 	_add_bound_param(spectrum_tab, "Spread", "Modifies how much wind and swell affect the direction of the waves.", spectrum.spread, 0.0, 1.0, 0.01, func(value : float) -> void: spectrum.spread = value)
 	_add_bound_param(spectrum_tab, "Detail", "Modifies the attenuation of high frequency waves.", spectrum.detail, 0.0, 1.0, 0.01, func(value : float) -> void: spectrum.detail = value)
-	_add_bound_param(spectrum_tab, "Displacement Scale", "Multiplies the waves' height and chop (1 = the spectrum's). Retune the cascades' whitecap with it.", spectrum.displacement_scale, 0.0, 4.0, 0.01, func(value : float) -> void: spectrum.displacement_scale = value, true)
+	_add_bound_param(spectrum_tab, "Displacement Scale", "Multiplies the waves' height and chop (1 = the spectrum's). Retune Whitecap Threshold with it.", spectrum.displacement_scale, 0.0, 4.0, 0.01, func(value : float) -> void: spectrum.displacement_scale = value, true)
 	_add_bound_param(spectrum_tab, "Choppiness", "Horizontal choppiness multiplier (1 = physical Gerstner). Higher sharpens crests.", spectrum.choppiness, 0.0, 2.0, 0.01, func(value : float) -> void: spectrum.choppiness = value)
 	_add_bound_param(spectrum_tab, "Wave Skewness", "Downwind forward pitch of wave crests (0 = symmetric).", spectrum.wave_skewness, 0.0, 0.6, 0.01, func(value : float) -> void: spectrum.wave_skewness = value)
 	_add_bound_param(spectrum_tab, "Normal Scale", "Multiplies the shaded wave slopes (1 = physical).", water.normal_scale, 0.0, 2.0, 0.01, func(value : float) -> void: water.normal_scale = value)
@@ -528,6 +535,9 @@ func _populate_values() -> void:
 	_set_named_spin("WaterClearRoughness", water.clear_roughness)
 	_set_named_spin("WaterFoamRoughness", water.foam_roughness)
 	_set_named_spin("FoamIntensity", water.foam_intensity)
+	for key : StringName in [&"whitecap_intensity", &"wake_foam_intensity", &"wake_foam_generation",
+			&"wake_foam_lifetime", &"sheet_aeration", &"deck_foam_intensity"]:
+		_set_named_spin(key, water.get(key))
 	_set_named_spin("WhitecapThreshold", water.whitecap_threshold)
 	_set_named_spin("WhitecapGeneration", water.whitecap_generation)
 	_set_named_spin("WhitecapLifetime", water.whitecap_lifetime)
@@ -559,6 +569,16 @@ func _populate_values() -> void:
 	if player_body:
 		_set_named_check("PlayerPositionHistory", player_body.debug_enabled)
 	_is_syncing = false
+
+
+func _add_foam_row(parent : VBoxContainer, key : StringName, caption : String, tooltip : String, seconds := false) -> void:
+	var spin := _add_float_row(parent, caption, tooltip, 0.2 if seconds else 0.0,
+		30.0 if seconds else 4.0, 0.1 if seconds else 0.01, seconds)
+	spin.name = key
+	spin.value_changed.connect(func(value : float) -> void:
+		if not _is_syncing and water:
+			water.set(key, value)
+	)
 
 
 func _add_bound_param(

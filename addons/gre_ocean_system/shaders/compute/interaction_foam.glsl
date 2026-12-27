@@ -1,9 +1,7 @@
 #[compute]
 #version 460
-// Visual white water in the camera's world-locked 128 m near window.
-// Unifies ship hull wakes, 3D MPM landings, deck drainage AND combined-wave
-// natural breaking into one surface Stage A (active front) / Stage B (residue)
-// wet-foam state. Never writes to wave or buoyancy state.
+// Wake only. The natural field is independent of the camera's interaction window.
+// Deposits feed a fast front and a slow residue without writing to buoyancy.
 #include "interaction_common.glslinc"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -17,11 +15,11 @@ layout(std430, set = 0, binding = 1) restrict readonly buffer HullBuffer {
 };
 
 layout(std430, set = 0, binding = 2) restrict buffer FoamBuffer {
-	vec4 foam[]; // two halves: (residue, front, prev_comp, source)
+	vec2 foam[]; // two halves of (residue, front)
 };
 
-// World horizontal slip (relative to orbital velocity and drift), material offset.
-layout(std430, set = 0, binding = 3) restrict buffer MotionBuffer { vec4 motion[]; };
+// World horizontal slip (relative to orbital velocity and drift).
+layout(std430, set = 0, binding = 3) restrict buffer MotionBuffer { vec2 motion[]; };
 layout(std430, set = 0, binding = 5) restrict writeonly buffer SurfaceBuffer { vec4 surface[]; };
 
 layout(std430, set = 0, binding = 4) restrict buffer FeedbackBuffer {
@@ -46,13 +44,11 @@ layout(push_constant) restrict readonly uniform PushConstants {
 	float crest_max_coverage; // ... toward this
 	float foam_offset_x;   // m: where the foam lies past its cell's centre
 	float foam_offset_z;
-	uint sources; // 1 entry, 2 separation, 4 wake crests, 8 landings/drainage, 16 natural whitecaps, 32 wet transport
+	uint sources; // 1 entry, 2 separation, 4 wake crests, 8 landings/drainage, 16 wet transport
 	uint reset_history;
 	uint cascade_count;
 	float water_level;
-	float whitecap_threshold;
-	float whitecap_generation;
-	float wind_speed;
+	float wake_generation;
 };
 #define OCEAN_SAMPLING_SET 1
 #define OCEAN_CASCADE_BUFFER_BINDING 0
@@ -64,13 +60,6 @@ layout(push_constant) restrict readonly uniform PushConstants {
 uint texel_index(ivec2 texel, int map_size) {
 	ivec2 t = texel & (map_size - 1);
 	return uint(t.y * map_size + t.x);
-}
-
-vec4 previous(ivec2 cell, int size) {
-	ivec2 t = cell & (size - 1);
-	if (reset_history != 0u || interaction_cell(t, ivec2(previous_origin_x, previous_origin_z), size) != cell)
-		return vec4(0.0);
-	return foam[uint(read_half * size * size) + texel_index(t, size)];
 }
 
 // For hulls outside the MPM domain use the superellipse's outward normal
@@ -131,16 +120,13 @@ void main() {
 	ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 cell = interaction_cell(texel, ivec2(origin_x, origin_z), map_size);
 	ivec2 src = cell - ivec2(shift_x, shift_z);
-	vec4 history = previous(src, map_size);
+	bool keep = reset_history == 0u && interaction_cell(src & (map_size - 1),
+		ivec2(previous_origin_x, previous_origin_z), map_size) == src;
+	uint old_index = uint(read_half) * count + texel_index(src, map_size);
+	vec2 history = keep ? foam[old_index] : vec2(0.0);
 	vec2 p = (vec2(cell) + 0.5) * cell_size + vec2(foam_offset_x, foam_offset_z);
 
-	// Sample combined multi-cascade displacement, orbital velocity and compression.
-	vec3 displacement;
-	vec3 orbital_vel;
-	float comp;
-	float long_comp;
-	ocean_sample_breaking_state(p, cell_size, displacement, orbital_vel, comp, long_comp);
-
+	vec3 displacement = ocean_sample_visual_displacement(p);
 	vec2 momentum = vec2(0.0);
 	float flux = 0.0;
 	vec2 shed = vec2(0.0);
@@ -154,16 +140,6 @@ void main() {
 	float rate = crest_rate * max(length(slope) - crest_slope, 0.0);
 	float wake_breaking = (sources & 4u) != 0u ? crest_max_coverage * (1.0 - exp(-rate * delta)) : 0.0;
 
-	// Combined-wave natural breaking inside the 128 m near window (same physics as 1 km far ring).
-	float eff_comp;
-	float natural_inject = 0.0;
-	if ((sources & 16u) != 0u && reset_history == 0u && cascade_count > 0u) {
-		natural_inject = ocean_breaking_injection(comp, long_comp, displacement.y, history.z,
-			whitecap_threshold, whitecap_generation, wind_speed, delta, eff_comp);
-	} else {
-		eff_comp = comp * (1.0 + 0.55 * max(long_comp, 0.0));
-	}
-
 	uint index = uint(texel.y * map_size + texel.x);
 	int fixed_air = atomicExchange(feedback[index * 2u], 0);
 	int fixed_front = atomicExchange(feedback[2u * count + index], 0);
@@ -171,32 +147,28 @@ void main() {
 	uint base_v = 3u * count + 2u * index;
 	ivec2 impulse = ivec2(atomicExchange(feedback[base_v], 0), atomicExchange(feedback[base_v + 1u], 0));
 
-	float wake_incoming = flux * delta + wake_breaking + (valid ? float(fixed_air) / 1024.0 : 0.0);
-	float incoming = wake_incoming + natural_inject;
-	float roller = valid ? 0.82 * (1.0 - exp(-float(fixed_front) / 1024.0)) : 0.0;
+	float incoming = flux * delta + wake_breaking + (valid ? float(fixed_air) / 1024.0 : 0.0);
+	float roller = valid ? 0.82 * (1.0 - exp(-wake_generation * float(fixed_front) / 1024.0)) : 0.0;
 
 	// Direct surface Stage A (active front) -> Stage B (persistent wet residue).
-	float charge = 1.0 - exp(-incoming);
-	float front = max(max(roller, natural_inject), history.y * exp(-delta / 0.55));
-	front += (1.0 - front) * (1.0 - exp(-2.0 * wake_incoming));
+	float dose = incoming * wake_generation;
+	float charge = 1.0 - exp(-dose);
+	float front = max(roller, history.y * exp(-delta / 0.55));
+	front += (1.0 - front) * (1.0 - exp(-2.0 * dose));
 
 	float coverage = history.x * decay;
 	float collapse = front * (1.0 - exp(-delta / 0.85));
 	coverage += max(0.88 - coverage, 0.0) * (1.0 - exp(-1.35 * (collapse + 0.45 * charge)));
 
 	uint dest = uint(1 - read_half) * count + index;
-	foam[dest] = vec4(coverage, front, eff_comp, charge);
+	foam[dest] = vec2(coverage, front);
 
-	vec4 prior = vec4(0.0);
-	ivec2 t = src & (map_size - 1);
-	if (reset_history == 0u && interaction_cell(t, ivec2(previous_origin_x, previous_origin_z), map_size) == src)
-		prior = motion[uint(read_half) * count + texel_index(t, map_size)];
-	// Natural breaking crests throw foam slightly forward with the wave's orbital velocity.
-	vec2 natural_momentum = natural_inject * (orbital_vel.xz * 0.35);
-	vec2 input_momentum = momentum * delta + (valid ? vec2(impulse) / 4096.0 : vec2(0.0)) + natural_momentum;
+	vec2 prior = keep ? motion[old_index] : vec2(0.0);
+	vec2 input_momentum = momentum * delta + (valid ? vec2(impulse) / 4096.0 : vec2(0.0));
 	float load = 0.13 + 0.48 * (history.x + 0.5 * history.y);
-	float exchange = 1.0 - exp(-incoming / load);
-	prior.xy = mix(prior.xy, input_momentum / max(incoming, 1e-6), exchange) + shed;
+	// Generation scales the entrained mass, not the slip speed of a deposit.
+	float exchange = 1.0 - exp(-dose / load);
+	prior = mix(prior, input_momentum / max(incoming, 1e-6), exchange) + shed;
 	motion[dest] = prior;
 
 	// Output pass 0 holds the softened, hull-masked interaction height.

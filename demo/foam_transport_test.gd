@@ -38,7 +38,7 @@ func _run() -> void:
 		rd.buffer_update(sim.feedback_buffer.rid, 0, input.size() * 4, input.to_byte_array())
 		sim.step(1.0 / fps, null, {}, 100.0, Vector3.ZERO)
 		var initial := _measure(sim)
-		var widest := initial.w
+		var widest := initial.z
 		var worst := 0.0
 		for second in 10:
 			for batch in 5:
@@ -51,27 +51,26 @@ func _run() -> void:
 			if not result.is_finite() or result.x < 0.0:
 				passed = false
 				break
-			widest = maxf(widest, result.w)
-			for c in 3:
+			widest = maxf(widest, result.z)
+			for c in 2:
 				worst = maxf(worst, absf(result[c] - initial[c]) / maxf(initial[c], 1e-8))
-		print("fps=%d mass_error=%.8f lateral_rms=%.3f -> %.3f m" % [fps, worst, initial.w, widest])
-		passed = passed and initial.x > 0.0 and worst < 0.005 and widest > initial.w + 0.15
+		print("fps=%d mass_error=%.8f lateral_rms=%.3f -> %.3f m" % [fps, worst, initial.z, widest])
+		passed = passed and initial.x > 0.0 and initial.y > 0.0 and worst < 0.005 and widest > initial.z + 0.15
 	if not passed:
 		push_error("Transport mass, positivity, finiteness or spreading check failed.")
 	quit(0 if passed else 1)
 
 
-func _measure(sim : GREOceanInteraction) -> Vector4:
-	var bytes := sim.context.device.buffer_get_data(sim._foam_buffer.rid, sim._foam_read_half * _COUNT * 16, _COUNT * 16)
-	if bytes.size() != _COUNT * 16:
-		return -Vector4.ONE
-	var sums := Vector4.ZERO
+func _measure(sim : GREOceanInteraction) -> Vector3:
+	var bytes := sim.context.device.buffer_get_data(sim._foam_buffer.rid, sim._foam_read_half * _COUNT * 8, _COUNT * 8)
+	if bytes.size() != _COUNT * 8:
+		return -Vector3.ONE
+	var sums := Vector3.ZERO
 	for i in _COUNT:
-		var q := Vector4(bytes.decode_float(i * 16), bytes.decode_float(i * 16 + 4),
-			bytes.decode_float(i * 16 + 8), bytes.decode_float(i * 16 + 12))
+		var q := Vector2(bytes.decode_float(i * 8), bytes.decode_float(i * 8 + 4))
 		if not q.is_finite() or q[q.min_axis_index()] < 0.0:
-			return -Vector4.ONE
+			return -Vector3.ONE
 		var x := mini(i % _N, _N - i % _N) * _DX
-		sums += Vector4(q.x, q.z, q.w, q.x * x * x)
-	sums.w = sqrt(sums.w / maxf(sums.x, 1e-8))
+		sums += Vector3(q.x, q.y, q.x * x * x)
+	sums.z = sqrt(sums.z / maxf(sums.x, 1e-8))
 	return sums

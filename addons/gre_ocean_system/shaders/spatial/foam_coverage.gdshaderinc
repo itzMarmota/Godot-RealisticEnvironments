@@ -4,11 +4,43 @@
 uniform vec2 wind_direction = vec2(0.0, 1.0);
 // Mean drift in tile units, with a separate phase along the wind.
 uniform vec3 foam_phase = vec3(0.0);
+uniform float whitecap_intensity = 1.0;
+uniform float wake_foam_intensity = 1.0;
 uniform bool show_whitecaps = true;
+uniform bool whitecap_enabled = false;
+uniform sampler2D whitecap_map : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform vec4 whitecap_window = vec4(0.0, 0.0, 1.0, 1.0);
+uniform vec2 whitecap_foam_offset = vec2(0.0);
+uniform float foam_flow_time = 0.0;
+
+// The interaction window gates wake deposits only. Its position must never
+// change the natural baseline, even with no interactive waves allocated.
+vec4 natural_whitecaps(vec2 rest, vec2 dx, vec2 dz, float horizon) {
+	if (!show_whitecaps) return vec4(0.0);
+	vec4 fallback = vec4(horizon, 0.0, 0.0, 0.0);
+	if (!whitecap_enabled) return fallback;
+	vec2 off = abs(rest - whitecap_window.xy) / whitecap_window.z;
+	// A broad radial handoff hides the outer toroidal seam on high flyovers.
+	float edge = smoothstep(0.68, 0.98, length(off));
+	float s = whitecap_window.w;
+	vec4 field = textureGrad(whitecap_map, (rest - whitecap_foam_offset) * s, dx * s, dz * s);
+	return mix(field, fallback, edge);
+}
 
 // Independent patches cover only the area left open by the other patches.
 float foam_union(float a, float b) {
 	return a + (1.0 - a) * b;
+}
+
+// RG = total and active coverage. BA = flow for the lace. A wake
+// entrains the existing natural detail only where it actually has mass.
+vec4 surface_foam(vec4 sea, vec2 wake, vec2 velocity) {
+	vec2 natural_area = clamp(sea.rg * whitecap_intensity, vec2(0.0), vec2(1.0));
+	vec2 wake_area = clamp(wake * wake_foam_intensity, vec2(0.0), vec2(1.0));
+	float total = foam_union(natural_area.x, wake_area.x);
+	float front = foam_union(natural_area.y, wake_area.y);
+	float share = wake_area.x / max(total, 0.001);
+	return vec4(total, min(front, total), mix(sea.ba, velocity, share));
 }
 
 // Inverse of the coverage test: restore uniform ranks after mixing and
@@ -24,10 +56,7 @@ float foam_rank(float noise, float lod) {
 
 // Area, independent of opacity. A symmetric edge preserves the mean of a
 // uniform rank. Keep the transition inside [0,1] even in very sparse foam.
-float foam_area(vec2 rest, float lod, float amount) {
-	if (amount <= 0.0 || amount >= 1.0 || lod >= 6.0 || textureSize(foam_detail, 0).x <= 1) {
-		return amount;
-	}
+float foam_detail_rank(vec2 rest, float lod) {
 	vec2 p = rest / max(foam_detail_tile_size, 0.01);
 	vec2 crosswind = vec2(-wind_direction.y, wind_direction.x);
 	vec2 streak = vec2(dot(p, wind_direction), dot(p, crosswind)) * vec2(0.08, 0.19);
@@ -36,7 +65,13 @@ float foam_area(vec2 rest, float lod, float amount) {
 	float fine = textureLod(foam_detail, p, lod).r;
 	float mid = textureLod(foam_detail, p * 0.27 + vec2(0.37, 0.71), max(lod - 2.0, 0.0)).r;
 	float coarse = textureLod(foam_detail, streak, max(lod - 2.4, 0.0)).r;
-	float rank = foam_rank(dot(vec3(fine, mid, coarse), vec3(0.46, 0.35, 0.19)), lod);
+	return foam_rank(dot(vec3(fine, mid, coarse), vec3(0.46, 0.35, 0.19)), lod);
+}
+
+// Use the same rank for both thresholds. The front stays inside the total
+// mask through filtering and temporal interpolation, including at the endpoints.
+float foam_area(float rank, float lod, float amount) {
+	if (amount <= 0.0 || amount >= 1.0) return amount;
 	// Reflect the filter at both endpoints. Without these two corrections
 	// the edge either adds a haze at zero or aliases as the amount shrinks.
 	float edge = 0.115 + 0.055 * lod;
@@ -49,17 +84,21 @@ float foam_area(vec2 rest, float lod, float amount) {
 
 // Dual-phase flow advection of the surface lace so foam patterns continuously
 // stretch and shear along eddies and breaking crests without snapping back.
-float foam_area_flow(vec2 rest, float lod, float amount, vec2 flow_vel, float flow_time) {
-	if (amount <= 0.0 || amount >= 1.0 || lod >= 5.5 || dot(flow_vel, flow_vel) < 1e-4) {
-		return foam_area(rest, lod, amount);
-	}
+vec2 foam_pattern(vec2 rest, float lod, vec2 amount) {
+	float rank = foam_detail_rank(rest, lod);
+	return vec2(foam_area(rank, lod, amount.x), foam_area(rank, lod, amount.y));
+}
+
+vec2 foam_area_flow(vec2 rest, float lod, vec2 amount, vec2 flow_vel) {
+	if (amount.x <= 0.0 || lod >= 6.0 || textureSize(foam_detail, 0).x <= 1) return amount;
+	if (dot(flow_vel, flow_vel) < 1e-4) return foam_pattern(rest, lod, amount);
 	const float FLOW_PERIOD = 2.4;
-	float p0 = fract(flow_time / FLOW_PERIOD);
+	float p0 = fract(foam_flow_time / FLOW_PERIOD);
 	float p1 = fract(p0 + 0.5);
 	float w = abs(2.0 * p0 - 1.0);
 	vec2 travel = flow_vel * (0.55 * FLOW_PERIOD);
-	float a0 = foam_area(rest - travel * p0, lod, amount);
-	float a1 = foam_area(rest - travel * p1, lod, amount);
+	vec2 a0 = foam_pattern(rest - travel * p0, lod, amount);
+	vec2 a1 = foam_pattern(rest - travel * p1, lod, amount);
 	return mix(a0, a1, w);
 }
 

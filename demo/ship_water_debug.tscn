@@ -26,7 +26,7 @@ target_path = NodePath("../SkySystem/WorldEnvironment")
 
 [node name="WindSystem" type="Node" parent="."]
 script = ExtResource("4_wind")
-wind_speed = 15.0
+wind_speed = 10.0
 wind_direction = 180.0
 
 [node name="Water" parent="." instance=ExtResource("3_water")]

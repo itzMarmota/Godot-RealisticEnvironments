@@ -1,19 +1,17 @@
 class_name GREOceanWhitecap
 extends RefCounted
-## World-space 1 km far whitecap simulation (internal, owned by GREOceanSystem):
-## a single 512x512 world-locked toroidal window (2 m/cell -> 1024 m x 1024 m)
-## centered on the camera. Evaluates combined multi-cascade wave breaking with
-## Stage A (active front) / Stage B (residue) separation and builds a full mip
-## chain so open-ocean whitecaps have zero periodic tiling and filter cleanly.
+## Shared natural whitecaps at every viewing distance inside a 1 km window.
+## History follows the sea even when interactive waves are disabled. Wake
+## deposits and their lifetime are owned separately by GREOceanInteraction.
 
 const SHADER_DIR := 'res://addons/gre_ocean_system/shaders/compute/'
-const MAP_SIZE := 512
-const CELL_SIZE := 2.0
+const MAP_SIZE := 1024
+const CELL_SIZE := 1.0
 const _MAX_CASCADES := 8
 
 ## Check context.failed after init_gpu().
 var context : GRERenderingContext
-## The mipmapped far whitecap texture: (total coverage, active front, flow_vx, flow_vz).
+## The mipmapped natural whitecap texture: (total coverage, active front, flow_vx, flow_vz).
 var map : GRERenderingContext.Descriptor
 
 var _state_buffer : GRERenderingContext.Descriptor
@@ -26,6 +24,7 @@ var _wave_set := RID()
 var _bound_a := RID()
 var _bound_b := RID()
 var _pipelines : Dictionary = {}
+var _mip_count := 0
 var _mip_sets : Array[RID] = []
 var _mip_steps : Array[Vector2i] = []
 
@@ -35,6 +34,7 @@ var _has_origin := false
 var _foam_drift := Vector2.ZERO
 var _read_half := 0
 var _needs_reset := true
+var _binding_error := false
 
 
 func init_gpu() -> void:
@@ -46,27 +46,27 @@ func init_gpu() -> void:
 		return
 
 	var stages := int(round(log(MAP_SIZE) / log(2.0)))
-	var mip_count := stages + 1
+	_mip_count = stages + 1
 	_mip_steps.clear()
 	var source_level := 0
-	while source_level < mip_count - 1:
-		var levels := mini(GREWaveGenerator.MIP_LEVELS_PER_DISPATCH, mip_count - 1 - source_level)
+	while source_level < _mip_count - 1:
+		var levels := mini(GREWaveGenerator.MIP_LEVELS_PER_DISPATCH, _mip_count - 1 - source_level)
 		_mip_steps.push_back(Vector2i(source_level, levels))
 		source_level += levels
 
 	_state_buffer = context.create_storage_buffer(MAP_SIZE * MAP_SIZE * 2 * 16)
 	_cascade_buffer = context.create_storage_buffer(_MAX_CASCADES * GREOceanSurfaceQueries.BYTES_PER_CASCADE)
-	_wave_sampler = context.create_sampler(GRERenderingContext.linear_sampler_state(RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT))
+	_wave_sampler = context.create_sampler(GRERenderingContext.linear_sampler_state(RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT, true))
 	_flat_array = context.create_texture_rid(RenderingDevice.TEXTURE_TYPE_2D_ARRAY, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT,
 		Vector3i(1, 1, 1), RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT, 1)
 	var usage := RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
-	map = context.create_texture(Vector2i(MAP_SIZE, MAP_SIZE), RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage, 0, [], mip_count)
+	map = context.create_texture(Vector2i(MAP_SIZE, MAP_SIZE), RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, usage, 0, [], _mip_count)
 	if context.failed:
 		return
-	context.device.texture_clear(map.rid, Color(0, 0, 0, 0), 0, mip_count, 0, 1)
+	context.device.texture_clear(map.rid, Color(0, 0, 0, 0), 0, _mip_count, 0, 1)
 
 	var views : Array[GRERenderingContext.Descriptor] = []
-	for mip in mip_count:
+	for mip in _mip_count:
 		views.push_back(context.create_texture_slice_view(map, 0, mip))
 	for mip_step in _mip_steps:
 		var chain : Array[GRERenderingContext.Descriptor] = []
@@ -99,6 +99,7 @@ func step(delta : float, camera : Camera3D, drift : Vector3, wind_speed : float,
 		return
 	var wave_count := _bind_surface(disp_a, disp_b, cascade_data, cascade_count)
 	if wave_count < 0:
+		_needs_reset = true
 		return
 	if camera != null:
 		_window_center = Vector2(camera.global_position.x, camera.global_position.z)
@@ -120,7 +121,7 @@ func step(delta : float, camera : Camera3D, drift : Vector3, wind_speed : float,
 		threshold, generation, lifetime, wind_speed,
 		wind_dir.x, wind_dir.y, 0.0, int(_needs_reset)
 	]), [_step_set, _wave_set])
-	_needs_reset = false
+	_needs_reset = wave_count == 0
 	_read_half = 1 - _read_half
 	for i in _mip_steps.size():
 		context.compute_list_add_barrier(compute_list)
@@ -132,6 +133,7 @@ func step(delta : float, camera : Camera3D, drift : Vector3, wind_speed : float,
 func _bind_surface(a : RID, b : RID, records : PackedByteArray, layers : int) -> int:
 	var stride := GREOceanSurfaceQueries.BYTES_PER_CASCADE
 	if layers < 0 or layers > _MAX_CASCADES or (layers > 0 and (not a.is_valid() or not b.is_valid() or records.size() < layers * stride)):
+		push_error("GREOceanWhitecap: invalid wave inputs, aging existing whitecaps only.")
 		layers = 0
 	if layers == 0:
 		a = _flat_array
@@ -144,13 +146,18 @@ func _bind_surface(a : RID, b : RID, records : PackedByteArray, layers : int) ->
 			GRERenderingContext.sampled_uniform(1, _wave_sampler, a),
 			GRERenderingContext.sampled_uniform(2, _wave_sampler, b)])
 		if not _wave_set.is_valid():
+			if not _binding_error:
+				push_error("GREOceanWhitecap: cannot bind wave maps. Clearing whitecaps until bindings recover.")
+				context.device.texture_clear(map.rid, Color(0, 0, 0, 0), 0, _mip_count, 0, 1)
+				_binding_error = true
 			return -1
+		_binding_error = false
 		_bound_a = a
 		_bound_b = b
 	return layers
 
 
-## The window the far whitecap map covers: centre (world x, z), half size (m) and 1 / size.
+## The window the natural whitecap map covers: centre (world x, z), half size (m) and 1 / size.
 func get_window() -> Vector4:
 	var window_size := MAP_SIZE * CELL_SIZE
 	@warning_ignore("integer_division")

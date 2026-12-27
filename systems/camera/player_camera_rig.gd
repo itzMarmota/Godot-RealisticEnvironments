@@ -34,6 +34,7 @@ enum CameraMode {
 @export var third_person_distance := 12.0
 @export var third_person_side_offset := 0.0
 @export_range(-60.0, 10.0, 0.1) var third_person_default_pitch_degrees := -18.0
+## Vertical follow smoothing rate in inverse seconds. Zero follows heave exactly.
 @export_range(0.0, 30.0, 0.01) var position_smoothing := 8.0
 @export_range(0.0, 30.0, 0.01) var rotation_smoothing := 12.0
 @export_range(0.0, 10.0, 0.01) var recenter_delay := 1.2
@@ -105,8 +106,6 @@ func _process(delta: float) -> void:
 	if not _camera.current:
 		return
 
-	_resolve_targets()
-
 	match active_mode:
 		CameraMode.FIRST_PERSON:
 			_update_first_person(delta)
@@ -137,9 +136,6 @@ func set_target_paths(follow_path: NodePath, first_person_path: NodePath, third_
 	follow_target_path = follow_path
 	first_person_anchor_path = first_person_path
 	third_person_focus_path = third_person_path
-	_follow_target = null
-	_first_person_anchor = null
-	_third_person_focus = null
 	_resolve_targets()
 	_initialize_mode(active_mode, true)
 
@@ -175,7 +171,7 @@ func _update_first_person(delta: float) -> void:
 		_apply_view_rotation(_look_yaw_offset, _pitch, delta)
 	else:
 		var target_position := anchor.global_position
-		global_position = _smooth_vector(global_position, target_position, position_smoothing, delta)
+		global_position = _follow_position(target_position, delta)
 		_apply_view_rotation(_get_target_yaw() + _look_yaw_offset, _pitch, delta)
 
 func _update_third_person(delta: float) -> void:
@@ -188,8 +184,7 @@ func _update_third_person(delta: float) -> void:
 	var target_yaw := _get_target_yaw()
 	var right := Basis(Vector3.UP, target_yaw + _look_yaw_offset) * Vector3.RIGHT
 	target_position += right * third_person_side_offset
-	global_position = _smooth_vector(global_position, target_position, position_smoothing, delta)
-	global_transform = Transform3D(Basis.IDENTITY, global_position)
+	global_transform = Transform3D(Basis.IDENTITY, _follow_position(target_position, delta))
 	_recenter_look(delta)
 	_apply_view_rotation(target_yaw + _look_yaw_offset, _pitch, delta)
 
@@ -262,12 +257,9 @@ func _initialize_mode(mode: CameraMode, snap: bool) -> void:
 	_mode_initialized = true
 
 func _resolve_targets() -> void:
-	if _follow_target == null and not follow_target_path.is_empty():
-		_follow_target = get_node_or_null(follow_target_path) as Node3D
-	if _first_person_anchor == null and not first_person_anchor_path.is_empty():
-		_first_person_anchor = get_node_or_null(first_person_anchor_path) as Node3D
-	if _third_person_focus == null and not third_person_focus_path.is_empty():
-		_third_person_focus = get_node_or_null(third_person_focus_path) as Node3D
+	_follow_target = get_node_or_null(follow_target_path) as Node3D
+	_first_person_anchor = get_node_or_null(first_person_anchor_path) as Node3D
+	_third_person_focus = get_node_or_null(third_person_focus_path) as Node3D
 
 func _get_free_look_direction() -> Vector3:
 	var horizontal := Input.get_vector(move_left_action, move_right_action, move_forward_action, move_back_action)
@@ -307,8 +299,10 @@ func _smooth_anchor_transform(from: Transform3D, to: Transform3D, rotation_smoot
 	var _basis := from.basis.slerp(to.basis, weight).orthonormalized()
 	return Transform3D(_basis, to.origin)
 
-func _smooth_vector(from: Vector3, to: Vector3, smoothing: float, delta: float) -> Vector3:
-	return from.lerp(to, _smoothing_weight(smoothing, delta))
+# Horizontal lag between physics ticks makes the hull oscillate in screen space.
+func _follow_position(target: Vector3, delta: float) -> Vector3:
+	target.y = lerpf(global_position.y, target.y, _smoothing_weight(position_smoothing, delta))
+	return target
 
 func _smoothing_weight(smoothing: float, delta: float) -> float:
 	return 1.0 if smoothing <= 0.0 else 1.0 - exp(-smoothing * delta)

@@ -11,12 +11,6 @@ extends Node3D
 
 var player_boat : GREFloatingBoat
 
-func _init() -> void:
-	if Engine.is_editor_hint(): return
-	#if DisplayServer.window_get_vsync_mode() == DisplayServer.VSYNC_ENABLED:
-	#	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
-
-
 func _ready() -> void:
 	if Engine.is_editor_hint():
 		return
