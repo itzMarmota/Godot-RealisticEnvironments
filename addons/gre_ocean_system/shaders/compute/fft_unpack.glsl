@@ -2,7 +2,7 @@
 #version 460
 /** 
  * Unpacks the IFFT outputs from the modulation stage and creates
- * the output displacement and normal maps.
+ * the output displacement, normal and slope-variance maps.
  */
 
 #define TILE_SIZE   (16U)
@@ -13,24 +13,18 @@ layout(local_size_x = TILE_SIZE, local_size_y = TILE_SIZE, local_size_z = 2) in;
 // The output maps have mip chains: these are 2D views of this layer's mip 0.
 layout(rgba16f, set = 0, binding = 0) restrict writeonly uniform image2D displacement_map;
 layout(rgba16f, set = 0, binding = 1) restrict writeonly uniform image2D normal_map;
-layout(rgba16f, set = 0, binding = 2) restrict readonly uniform image2D previous_normal_map;
-layout(rgba16f, set = 0, binding = 3) restrict writeonly uniform image2D variance_map;
+layout(rgba16f, set = 0, binding = 2) restrict writeonly uniform image2D variance_map;
 
 layout(std430, set = 1, binding = 0) restrict buffer FFTBuffer {
 	vec2 data[]; // map_size x map_size x num_spectra x 2 * spectrum slots
 };
 
 layout(push_constant) restrict readonly uniform PushConstants {
-	uint buffer_slot;    // region of the FFT buffer (the spectrum slot)
-	float whitecap;      // foam forms where the rendered surface's Jacobian is below this
-	float foam_grow;     // coverage added this update per unit of Jacobian below whitecap
-	float foam_decay;    // this update's share of the e-folding lifetime (update interval / lifetime)
+	uint buffer_slot;         // region of the FFT buffer (the spectrum slot)
 	float displacement_scale; // GREWaveSpectrum.displacement_scale, as the vertex shader draws the waves
-	int foam_shift_x;    // texels the foam drifts downwind this update (x along world x, y along world z)
-	int foam_shift_y;
-	float choppiness;    // GREWaveSpectrum.choppiness (1 = physical horizontal displacement)
-	float skewness_x;    // GREWaveSpectrum.wave_skewness * wave_dir.x (downwind forward pitch)
-	float skewness_z;    // GREWaveSpectrum.wave_skewness * wave_dir.z
+	float choppiness;         // GREWaveSpectrum.choppiness (1 = physical horizontal displacement)
+	float skewness_x;         // GREWaveSpectrum.wave_skewness * wave_dir.x (downwind forward pitch)
+	float skewness_z;
 };
 
 // Tiling doesn't provide much of a benefit here (but it does a *little*)
@@ -39,6 +33,7 @@ shared vec2 tile[NUM_SPECTRA][TILE_SIZE][TILE_SIZE];
 // Note: There is an assumption that the FFT does not transpose a second time. Thus,
 //       we access the FFT buffer at an offset of NUM_LAYERS*map_size*map_size
 #define FFT_DATA(id, layer) (data[buffer_slot*map_size*map_size*NUM_SPECTRA*2 + NUM_SPECTRA*map_size*map_size + (layer)*map_size*map_size + (id).y*map_size + (id).x])
+
 void main() {
 	const uint map_size = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
 	const uvec3 id_local = gl_LocalInvocationID;
@@ -86,18 +81,8 @@ void main() {
 				(1.0 + j_zz) * dhy_dx - j_zx * dhy_dz,
 				(1.0 + j_xx) * dhy_dz - j_xz * dhy_dx
 			) / max(chop_jacobian, 0.25);
-
-			// Foam coverage (0-1). It forms where the rendered surface is compressed
-			// (Jacobian below whitecap: the crests that look sharp), fades with the
-			// cascade's lifetime, and stays with the water: the map is indexed by rest
-			// position, so foam left by a passing crest stays behind it. The water's mean
-			// drift (wind drift and Stokes drift) carries it downwind, whole texels at a time.
-			ivec2 source = (id - ivec2(foam_shift_x, foam_shift_y)) & ivec2(int(map_size) - 1);
-			float foam = imageLoad(previous_normal_map, source).a * exp(-foam_decay);
-			foam += max(whitecap - chop_jacobian, 0.0) * foam_grow;
-			foam = clamp(foam, 0.0, 1.0);
 			// z: squared slope, the second moment the mip chain averages (mip_chain.glsl).
-			imageStore(normal_map, id, vec4(gradient, dot(gradient, gradient), foam));
+			imageStore(normal_map, id, vec4(gradient, dot(gradient, gradient), 0.0));
 			// 2x2 slope second moments (sx^2, sz^2, sx*sz) for anisotropic LEAN mapping.
 			imageStore(variance_map, id, vec4(gradient.x * gradient.x, gradient.y * gradient.y, gradient.x * gradient.y, 0.0));
 			break;

@@ -65,6 +65,9 @@ layout(push_constant) restrict readonly uniform PushConstants {
 	float inter_cell_size;
 	uint active_ship_count;
 	float deck_drain_rate;
+	float foam_offset_x;
+	float foam_offset_z;
+	uint foam_sources;
 };
 
 #define OCEAN_SAMPLING_SET 1
@@ -108,7 +111,7 @@ float sample_interaction_height(vec2 world_xz) {
 	return textureLod(interaction_map, world_xz / (2.0 * window_half), 0.0).r * fade;
 }
 
-void deposit_ocean_feedback(vec2 world_xz, float foam_add, float impulse_add) {
+void deposit_ocean_feedback(vec2 world_xz, float foam_add, float impulse_add, vec2 slip) {
 	if (inter_map_size <= 0 || inter_cell_size <= 0.0) {
 		return;
 	}
@@ -119,10 +122,24 @@ void deposit_ocean_feedback(vec2 world_xz, float foam_add, float impulse_add) {
 		return;
 	}
 	uint idx = uint(texel.y * inter_map_size + texel.x) * 2u;
-	int f_fixed = int(clamp(foam_add, 0.0, 0.5) * 1024.0);
 	int i_fixed = int(clamp(impulse_add, -1.5, 1.5) * 1024.0);
-	if (f_fixed > 0) {
-		atomicAdd(interaction_feedback[idx], f_fixed);
+	// Air follows the drifting rest grid. Keep the wave kick on its own lattice.
+	if ((foam_sources & 8u) != 0u && foam_add > 0.0) {
+		vec2 rest = ocean_invert_horizontal_displacement(world_xz);
+		ivec2 dest = ivec2(floor((rest - vec2(foam_offset_x, foam_offset_z)) / inter_cell_size));
+		ivec2 t = dest & (inter_map_size - 1);
+		if (interaction_cell(t, origin, inter_map_size) == dest) {
+			float area_scale = 0.0625 / (inter_cell_size * inter_cell_size);
+			int air = int(round(min(foam_add * area_scale, 0.5) * 1024.0));
+			if (air > 0) {
+				int dest_idx = t.y * inter_map_size + t.x;
+				atomicAdd(interaction_feedback[2 * dest_idx], air);
+				int base_v = 3 * inter_map_size * inter_map_size + 2 * dest_idx;
+				ivec2 impulse = ivec2(round(clamp(slip, -4.0, 4.0) * float(air * 4)));
+				atomicAdd(interaction_feedback[base_v], impulse.x);
+				atomicAdd(interaction_feedback[base_v + 1], impulse.y);
+			}
+		}
 	}
 	if (i_fixed != 0) {
 		atomicAdd(interaction_feedback[idx + 1u], i_fixed);
@@ -464,7 +481,9 @@ void main() {
 	if (drained_h > 1e-4 && near_sea) {
 		float area_cell = dx * dz;
 		vec2 drop_xz = sea_world_pos + sea_out_dir_world * 0.45;
-		deposit_ocean_feedback(drop_xz, drained_h * area_cell * 20.0, -drained_h * area_cell * 7.0);
+		vec3 runoff = mat3(ship.local_to_world) * (vec3(u_C.x, 0.0, u_C.y) + cross(omega, r_vec));
+		vec2 slip = runoff.xz + ship.body_linear_vel.xz - ship.water_vel_world.xz;
+		deposit_ocean_feedback(drop_xz, drained_h * area_cell * 20.0, -drained_h * area_cell * 7.0, slip);
 	}
 
 	// Update surface wetness, turbulent energy and smoothed velocity for water & wet-wood rendering.

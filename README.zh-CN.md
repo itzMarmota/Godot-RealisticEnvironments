@@ -94,9 +94,18 @@ GREWindSystem --- wind ---> GREOceanSystem <--- sky source --- GRESkySystem --- 
 `demo/ship_water_debug.tscn` 是一个最小船水交互调试场景，内置多视角切换、一键船头
 砸水、暂停和慢放。在这个场景中按 **B** 让船首扎入水面，按**空格**暂停，按 **F2**
 切换调试视图。将 **Foam** 滑块调到 0，可以对比同一瞬间有无泡沫的效果。
-**Fine Spray** 可单独调整水雾和细飞沫，暂停后仍可调整。试试在平静海况下让小艇以
-8 m/s 航行，从侧面观察飞沫沿船舷飘散。用 **3D Rear Sheet** 单独查看后层水幕，
+**Fine Spray** 可单独调整水雾和细飞沫，暂停后仍可调整。选择平静海况，将巡航目标设为
+8 m/s，在小艇和帆船之间切换，分别按 **B**，对比船首水幕向两舷展开的宽度和爬升高度。
+切换到侧视角慢放，可以观察浪峰向外翻卷、落回海面，再沿船舷留下一道白浪。
+用 **3D Rear Sheet** 单独查看后层水幕，
 或用 **3D Overlap** 区分单层水幕（青色）和双层重叠区域（金色）。
+
+用 **Entry** 和 **Separation** 分别开关入水和分离流卷气。切换 **Wet transport**，
+对照 **Wake Foam**、**Wet Flow** 和 **Wake Curl** 查看尾沫形状、流速和旋转方向。在 **Submerged Air** 视图中
+切换 **Delayed rise**，对比延迟浮升和瞬时浮出。每次更改尾沫来源后，
+下一物理步会清除旧尾迹。依次查看 **Target Area**、**Filtered Area** 和 **Foam Weight**，
+可以比较目标面积、细节过滤后的面积和最终混合权重。固定航迹截图、GPU 计时和覆盖率
+测试见[泡沫回放说明](docs/foam-replay.zh-CN.md)。
 
 | 输入 | 操作 |
 | --- | --- |

@@ -14,6 +14,11 @@ render_mode cull_disabled, depth_draw_never;
 uniform sampler2D fluid_surface_map : filter_nearest, repeat_disable;
 uniform bool rear_sheet = false;
 uniform float sheet_gap;
+uniform sampler2D contact_map : filter_linear, repeat_disable;
+uniform vec3 contact_grid; // world XZ of first column, spacing (m)
+uniform sampler2D interaction_foam_map : filter_linear_mipmap, repeat_enable;
+uniform vec2 interaction_foam_offset;
+uniform sampler2D interaction_flow_map : filter_linear, repeat_enable;
 uniform float fluid_time = 0.0;
 // 1 X-ray, 2 normals, 3 depth, 4 raw splats, 5 rear only, 6 overlap.
 uniform int fluid_debug_mode = 0;
@@ -24,6 +29,8 @@ varying vec3 v_view;
 varying float v_sheet_backlit;
 
 #include "res://addons/gre_ocean_system/shaders/spatial/ocean_surface_optics.gdshaderinc"
+
+#include "res://addons/gre_ocean_system/shaders/spatial/foam_coverage.gdshaderinc"
 
 vec3 view_pos_at_depth(vec2 uv, float z_lin, mat4 inv_proj) {
 	vec2 ndc = uv * 2.0 - 1.0;
@@ -130,17 +137,45 @@ void fragment() {
 	vec3 world_pos = (INV_VIEW_MATRIX * vec4(p_view, 1.0)).xyz;
 	vec3 world_normal = normalize((INV_VIEW_MATRIX * vec4(n_view, 0.0)).xyz);
 
+	// The particle solver has already inverted horizontal wave displacement.
+	// Follow that same rest position across the toe of the sheet, including
+	// the interactive wave that advanced after the particle step.
+	float cell = max(contact_grid.z, 0.001);
+	vec2 column = (world_pos.xz - contact_grid.xy) / cell;
+	vec4 contact = textureLod(contact_map, (column + 0.5) / vec2(textureSize(contact_map, 0)), 0.0);
+	vec2 rest = world_pos.xz + contact.xy;
+	vec3 wake = vec3(0.0);
+	vec2 foam_band = vec2(0.0);
+	vec2 foam_slide = vec2(0.0);
+	if (interaction_enabled) {
+		vec2 off = abs(rest - interaction_window.xy) / interaction_window.z;
+		float fade = 1.0 - smoothstep(0.8, 1.0, max(off.x, off.y));
+		wake = textureLod(interaction_map, rest * interaction_window.w, 0.0).xyz * fade;
+		foam_slide = textureLod(interaction_flow_map, (rest - interaction_foam_offset) * interaction_window.w, 0.0).zw * fade;
+		foam_band = textureLod(interaction_foam_map, (rest - interaction_foam_offset) * interaction_window.w, 0.0).xy * fade;
+	}
+	// The sheet was attached before the ocean step. Span both heights
+	// when the wave moves through the sheet within a single tick.
+	float clearance = world_pos.y - (water_level + contact.z + max(wake.x, contact.w));
+	float foot = (1.0 - smoothstep(0.0, 1.22 * cell, clearance)) * (1.0 - smoothstep(0.64, 0.97, spray_factor));
 	if (num_cascades > 0) {
-		uint fine_idx = uint(max(num_cascades - 1, 0));
-		float layer_id = spectrum_blend_states[fine_idx].x;
-		float b_w = wave_frame_blends[fine_idx].x;
+		uint fine_idx = uint(num_cascades - 1);
 		vec2 w_uv = (world_pos.xz + vec2(world_pos.y * 0.55, -fluid_time * 0.65)) * 0.36;
-		vec2 rip = mix(textureLod(normals_a, vec3(w_uv, layer_id), 1.0).xy, textureLod(normals_b, vec3(w_uv, layer_id), 1.0).xy, b_w);
+		vec2 rip = cascade_slope(fine_idx, w_uv / max(map_scales[fine_idx].xy, vec2(1e-6)), 1.0);
 		vec3 rip_world = vec3(-rip.x, 0.0, -rip.y) * (0.22 * normal_scale * (1.0 - spray_factor * 0.5));
 		world_normal = normalize(world_normal + rip_world);
-		n_view = normalize((VIEW_MATRIX * vec4(world_normal, 0.0)).xyz);
 	}
-
+	float sea_foam = foam_band.x;
+	if (foot > 0.0) {
+		vec2 slope = wake.yz;
+		for (uint i = 0u; i < uint(min(num_cascades, fragment_cascade_limit)); ++i) {
+			slope += cascade_slope(i, rest, 0.0);
+		}
+		vec3 sea_normal = normalize(vec3(-slope.x * normal_scale, 1.0, -slope.y * normal_scale));
+		if (dot(world_normal, sea_normal) < 0.0) sea_normal = -sea_normal;
+		world_normal = normalize(mix(world_normal, sea_normal, foot * 0.86));
+	}
+	n_view = normalize((VIEW_MATRIX * vec4(world_normal, 0.0)).xyz);
 	vec3 view_dir_world = normalize(CAMERA_POSITION_WORLD - world_pos);
 	if (dot(world_normal, view_dir_world) < 0.0) {
 		world_normal = -world_normal;
@@ -202,9 +237,16 @@ void fragment() {
 			textureLod(foam_detail, uvw.xy, lod).r);
 		float lace = dot(pattern, weights);
 		float aeration = (0.94 * spray_factor + 0.04) * mix(0.58, 1.0, smoothstep(0.0, 0.11, thickness));
-		float air = saturate(foam_intensity * aeration);
+		float air = saturate(foam_intensity * max(aeration, foam_band.y * sqrt(foot)));
 		float bubbles = smoothstep(0.91 - air, 1.09 - air, lace);
 		float foam = mix(air, bubbles, 0.68 * (1.0 - smoothstep(1.5, 5.5, lod))) * smoothstep(0.0, 0.12, air);
+		if (foot > 0.0) {
+			float amount = saturate(sea_foam * foam_intensity);
+			float sea_lod = max(0.0, lod - log2(max(no_v, 0.18)));
+			float mobile = smoothstep(0.0, 0.09, foam_band.x) * (1.0 - smoothstep(3.0, 6.0, sea_lod));
+			float sea_weight = foam_area(rest - mobile * foam_slide, sea_lod, amount) * foam_opacity(amount, foam_band.y * foam_intensity);
+			foam = mix(foam, sea_weight, foot);
+		}
 		float sheet_roughness = mix(clamp(clear_roughness + 0.09, 0.09, 0.28), foam_roughness, foam);
 		float sky_fresnel = rough_fresnel(no_v, sheet_roughness, sky_reflection_f0);
 
@@ -220,6 +262,8 @@ void fragment() {
 		// Keep their rims translucent beside the full-resolution fine spray.
 		float isolated = smoothstep(0.64, 0.98, spray_factor) * (1.0 - smoothstep(0.008, 0.045, thickness));
 		sheet_presence *= 1.0 - 0.62 * isolated;
+		// Let the actual sea supply the last part of the transition.
+		sheet_presence *= 1.0 - foot * 0.76;
 		if (sheet_presence < 0.01) discard;
 
 		// The screen copy precedes the transparent ocean. Refract only nearby

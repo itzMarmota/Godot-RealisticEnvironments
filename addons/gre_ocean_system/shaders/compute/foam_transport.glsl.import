@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bap3pj3cjx38"
+path="res://.godot/imported/foam_transport.glsl-644a371c3b202b58e8526166a9fcb169.res"
+
+[deps]
+
+source_file="res://addons/gre_ocean_system/shaders/compute/foam_transport.glsl"
+dest_files=["res://.godot/imported/foam_transport.glsl-644a371c3b202b58e8526166a9fcb169.res"]
+
+[params]
+

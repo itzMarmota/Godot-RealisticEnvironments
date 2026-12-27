@@ -190,9 +190,8 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 	set(value):
 		foam_roughness = value
 		_set_water_shader_parameter(&'foam_roughness', foam_roughness)
-## Pattern that reveals foam coverage as lace and bubbles: foam shows where the
-## pattern exceeds 1 - coverage, so its values must be uniformly distributed
-## (see textures/generate_foam_detail.py).
+## Uniformly distributed ranks for the foam pattern. The multi-scale filter is
+## calibrated for textures/foam_detail.png. Other textures may shift mean coverage.
 @export var foam_detail_texture : Texture2D = preload('res://addons/gre_ocean_system/textures/foam_detail.png') :
 	set(value):
 		foam_detail_texture = value
@@ -202,6 +201,16 @@ const _SURFACE_DRIFT_WIND_SHARE := 0.03
 	set(value):
 		foam_detail_tile_size = value
 		_set_water_shader_parameter(&'foam_detail_tile_size', foam_detail_tile_size)
+## Combined horizontal wave compression (1 - J) above which natural crests break into whitecaps.
+## Lower values produce whitecaps on gentler waves; 0.28 gives scattered breaking at ~10 m/s wind.
+@export_range(0.0, 1.5, 0.01) var whitecap_threshold := 0.28 :
+	set(value):
+		whitecap_threshold = value
+		_set_water_shader_parameter(&'foam_whitecap_threshold', whitecap_threshold)
+## Injection rate of natural whitecaps when wave compression exceeds whitecap_threshold.
+@export_range(0.0, 40.0, 0.1, "or_greater") var whitecap_generation := 6.0
+## Seconds for residual natural whitecap foam (Stage B) to decay to 1/e in the 1 km world clipmap.
+@export_range(0.2, 30.0, 0.1, "or_greater", "suffix:s") var whitecap_lifetime := 6.0
 
 @export_group('Sky')
 ## The sky the water reflects and is lit by: a GRESkySystem, or any node with the sky
@@ -474,8 +483,14 @@ var _lod_grid := GREOceanLodGrid.new(_set_water_shader_parameter)
 ## The interactive waves (null when off, in the editor, or after their GPU resources
 ## failed), their map bound to the water material, and a flat map bound without them.
 var _interaction : GREOceanInteraction
+var _whitecap : GREOceanWhitecap
+var _foam_phase := Vector3.ZERO
+var _foam_sources := GREOceanInteraction.ALL_FOAM_SOURCES
+var _show_whitecaps := true
 var _interaction_map := Texture2DRD.new()
 var _interaction_foam_map := Texture2DRD.new()
+var _interaction_flow_map := Texture2DRD.new()
+var _whitecap_map := Texture2DRD.new()
 var _flat_interaction_map : ImageTexture
 ## Ship-local 2.5D shallow-water green-water solver and 3D hull ocean mask manager
 ## (runtime only; null in the editor or if its GPU resources fail).
@@ -518,6 +533,7 @@ func _ready() -> void:
 	_setup_water_mesh()
 	_setup_wave_generator()
 	_setup_underwater()
+	_setup_whitecap()
 	_setup_interaction()
 	_setup_deck_water()
 	_setup_fluid_3d()
@@ -545,7 +561,16 @@ func _process(delta : float) -> void:
 	_update_underwater(camera)
 	_time += delta
 	_surface_queries.advance_clock(_time, get_physics_process_delta_time())
-	_surface_queries.set_surface_drift(_get_surface_drift())
+	var drift := _get_surface_drift()
+	_surface_queries.set_surface_drift(drift)
+	# Advect the lace with both histories. Fine and mid tiles repeat
+	# together after 100 tiles (0.27). Wrap the wind-aligned octave separately.
+	var step_uv := Vector2(drift.x, drift.z) * (delta / maxf(foam_detail_tile_size, 0.01))
+	_foam_phase.x = fposmod(_foam_phase.x + step_uv.x, 100.0)
+	_foam_phase.y = fposmod(_foam_phase.y + step_uv.y, 100.0)
+	_foam_phase.z = fposmod(_foam_phase.z + step_uv.length() * 0.08, 1.0)
+	_set_water_shader_parameter(&'foam_phase', _foam_phase)
+	_set_water_shader_parameter(&'foam_flow_time', _time)
 	# No generator means no cascades: a flat ocean.
 	if _wave_generator != null:
 		_update_waves(delta)
@@ -607,8 +632,17 @@ func _physics_process(delta : float) -> void:
 			_interaction,
 			spray_sheet_intensity
 		)
+	var wind_speed := get_wind_speed()
+	var wind_dir := GREWindSource.direction_to_vector(get_wind_direction_degrees())
+	if _whitecap != null:
+		_whitecap.step(delta, camera, drift, wind_speed, wind_dir,
+			whitecap_threshold, whitecap_generation, whitecap_lifetime,
+			disp_a, disp_b, _cascade_data, cascade_count)
+		_set_water_shader_parameter(&'whitecap_window', _whitecap.get_window())
+		_set_water_shader_parameter(&'whitecap_foam_offset', _whitecap.get_foam_offset())
 	if _interaction != null:
-		_interaction.step(delta, camera, disturbances, spectrum.water_depth, drift)
+		_interaction.step(delta, camera, disturbances, spectrum.water_depth, drift, disp_a, disp_b, _cascade_data, cascade_count,
+			whitecap_threshold, whitecap_generation, wind_speed)
 		_set_water_shader_parameter(&'interaction_window', _interaction.get_window())
 		_set_water_shader_parameter(&'interaction_foam_offset', _interaction.get_foam_offset())
 
@@ -663,6 +697,21 @@ static func copy_shared_water_parameters(dst : ShaderMaterial, src : ShaderMater
 			dst.set_shader_parameter(prop, val)
 
 
+## Isolate surface foam sources for comparisons. Disabling a source leaves waves,
+## buoyancy and airborne water intact. Changing wake sources clears wake foam history
+## on the next tick. Whitecaps are masked at draw time and keep evolving.
+## Entry and separation control both resolved and approximate waterlines. Turning
+## off delayed rise sends newly entrained air straight to the surface for comparison.
+## Turn wet transport off to isolate mean drift and the original air diffusion.
+func set_foam_debug_sources(whitecaps : bool, entry : bool, separation : bool, crests : bool, deposits : bool, _unused_delayed_rise : bool, wet_transport : bool) -> void:
+	_show_whitecaps = whitecaps
+	if _is_running():
+		_set_water_shader_parameter(&'show_whitecaps', _show_whitecaps)
+	_foam_sources = int(entry) | (int(separation) << 1) | (int(crests) << 2) | (int(deposits) << 3) | (int(whitecaps) << 4) | (int(wet_transport) << 5)
+	if _interaction != null:
+		_interaction.foam_sources = _foam_sources
+
+
 ## Switches diagnostic debug visualization for the coupled ship-water interaction solvers.
 ## deck_mode: 0 = shaded, 1 = SWE depth + grid, 2 = SWE velocity, 3 = baked hull topography.
 ## fluid_mode: 0 = shaded, 1 = thickness/coverage X-Ray, 2 = world normals, 3 = depth contours,
@@ -688,6 +737,7 @@ func _is_running() -> bool:
 
 ## Pushes every shader parameter this node owns into the current water material.
 func _push_all_shader_parameters() -> void:
+	_set_water_shader_parameter(&'show_whitecaps', _show_whitecaps)
 	_set_water_shader_parameter(&'water_level', water_level)
 	_set_water_shader_parameter(&'underwater_shaft_steps', UNDERWATER_SHAFT_STEPS[shader_quality])
 	_set_water_shader_parameter(&'water_absorption', water_absorption)
@@ -700,6 +750,8 @@ func _push_all_shader_parameters() -> void:
 	_set_water_shader_parameter(&'foam_roughness', foam_roughness)
 	_set_water_shader_parameter(&'foam_detail', foam_detail_texture)
 	_set_water_shader_parameter(&'foam_detail_tile_size', foam_detail_tile_size)
+	_set_water_shader_parameter(&'foam_whitecap_threshold', whitecap_threshold)
+	_set_water_shader_parameter(&'foam_flow_time', _time)
 	_set_water_shader_parameter(&'sky_reflection_strength', sky_reflection_strength)
 	_set_water_shader_parameter(&'sky_reflection_f0', sky_reflection_f0)
 	_set_water_shader_parameter(&'sun_specular_strength', sun_specular_strength)
@@ -710,6 +762,7 @@ func _push_all_shader_parameters() -> void:
 	_update_manual_sky_shader_parameters()
 	_lod_grid.set_cell_size(mesh_base_cell_size, true)
 	_bind_wave_textures()
+	_bind_whitecap_map()
 	_bind_interaction_map()
 	_bind_hull_topography()
 	_update_cascade_uniforms()
@@ -790,6 +843,35 @@ func _bind_wave_textures() -> void:
 	_set_water_shader_parameter(&'variances_a', maps[4], true)
 	_set_water_shader_parameter(&'variances_b', maps[5], true)
 
+## Initializes the 1 km world-space far whitecap clipmap (runtime only).
+func _setup_whitecap() -> void:
+	if not _is_running() or Engine.is_editor_hint():
+		return
+	var _previous_whitecap := _whitecap
+	_whitecap = null
+	var wc := GREOceanWhitecap.new()
+	wc.init_gpu()
+	if wc.context.failed:
+		push_error("GREOceanSystem %s: the far whitecap GPU resources failed; far whitecaps use analytical fallback." % get_path())
+	else:
+		_whitecap = wc
+	if _whitecap != null:
+		_whitecap_map.texture_rd_rid = _whitecap.map.rid
+	_bind_whitecap_map()
+	if _whitecap == null:
+		_whitecap_map.texture_rd_rid = RID()
+
+func _bind_whitecap_map() -> void:
+	_set_water_shader_parameter(&'whitecap_enabled', _whitecap != null)
+	if _whitecap != null:
+		_set_water_shader_parameter(&'whitecap_map', _whitecap_map, true)
+		_set_water_shader_parameter(&'whitecap_window', _whitecap.get_window())
+		_set_water_shader_parameter(&'whitecap_foam_offset', _whitecap.get_foam_offset())
+		return
+	if _flat_interaction_map == null:
+		_flat_interaction_map = ImageTexture.create_from_image(Image.create_empty(1, 1, false, Image.FORMAT_RGBAH))
+	_set_water_shader_parameter(&'whitecap_map', _flat_interaction_map, true)
+
 ## (Re)builds the interactive waves for interaction_map_size and interaction_cell_size.
 ## Runtime only; off when the size is 0 or their GPU resources fail.
 func _setup_interaction() -> void:
@@ -810,28 +892,33 @@ func _setup_interaction() -> void:
 			push_error("GREOceanSystem %s: the interactive waves' GPU resources failed; they are off." % get_path())
 		else:
 			_interaction = interaction
+			interaction.foam_sources = _foam_sources
 	# Swapped in place, never through RID() (that frees the texture the material holds).
 	if _interaction != null:
 		_interaction_map.texture_rd_rid = _interaction.map.rid
 		_interaction_foam_map.texture_rd_rid = _interaction.foam_map.rid
+		_interaction_flow_map.texture_rd_rid = _interaction.flow_map.rid
 	_bind_interaction_map()
 	if _interaction == null:
 		# The materials now hold the flat map. Detach the wrappers while
 		# _previous_interaction still owns both underlying RD textures.
 		_interaction_map.texture_rd_rid = RID()
 		_interaction_foam_map.texture_rd_rid = RID()
+		_interaction_flow_map.texture_rd_rid = RID()
 
 func _bind_interaction_map() -> void:
 	_set_water_shader_parameter(&'interaction_enabled', _interaction != null)
 	if _interaction != null:
 		_set_water_shader_parameter(&'interaction_map', _interaction_map, true)
 		_set_water_shader_parameter(&'interaction_foam_map', _interaction_foam_map, true)
+		_set_water_shader_parameter(&'interaction_flow_map', _interaction_flow_map, true)
 		_set_water_shader_parameter(&'interaction_window', _interaction.get_window())
 		return
 	if _flat_interaction_map == null:
 		_flat_interaction_map = ImageTexture.create_from_image(Image.create_empty(1, 1, false, Image.FORMAT_RGBAH))
 	_set_water_shader_parameter(&'interaction_map', _flat_interaction_map, true)
 	_set_water_shader_parameter(&'interaction_foam_map', _flat_interaction_map, true)
+	_set_water_shader_parameter(&'interaction_flow_map', _flat_interaction_map, true)
 
 ## Initializes the ship-local 2.5D shallow-water solver and 3D hull ocean mask manager
 ## (runtime only).
@@ -916,6 +1003,7 @@ func _update_micro_roughness() -> void:
 	_set_water_shader_parameter(&'clear_roughness', clear_roughness)
 	_set_water_shader_parameter(&'short_wave_slope_variance', short_wave_variance)
 	_set_water_shader_parameter(&'wind_direction', GREWindSource.direction_to_vector(get_wind_direction_degrees()))
+	_set_water_shader_parameter(&'foam_wind_speed', wind_speed)
 
 ## Updates every cascade whose newest frame the display has reached. A cascade
 ## computes its next frame one update interval ahead of now, so blending from
@@ -924,7 +1012,6 @@ func _update_waves(frame_delta : float) -> void:
 	var wind_speed := _get_base_wind_speed()
 	var wind_direction := get_wind_direction_degrees()
 	_check_peak_wavelength(wind_speed)
-	var drift := _get_surface_drift()
 	var all_have_frames := true
 	for i in cascades.size():
 		var state := _cascade_states[i]
@@ -935,7 +1022,6 @@ func _update_waves(frame_delta : float) -> void:
 			var frame_time := _time + interval
 			var step := frame_time - state.frame_time if state.frame_count > 0 else 0.0
 			state.advance(step, cascades[i], spectrum, wind_speed, wind_direction)
-			state.advance_foam_drift(step, Vector2(drift.x, drift.z), cascades[i].tile_length / simulation_map_size)
 			var wave_dir_world := GREWindSource.direction_to_vector(90.0 - state.wave_direction)
 			_wave_generator.update_cascade(i, cascades[i], state, spectrum.displacement_scale, spectrum.choppiness, wave_dir_world * spectrum.wave_skewness)
 			state.previous_frame_time = state.frame_time
@@ -1373,7 +1459,10 @@ func _notification(what: int) -> void:
 		_wave_generator = null
 		_interaction_map.texture_rd_rid = RID()
 		_interaction_foam_map.texture_rd_rid = RID()
+		_interaction_flow_map.texture_rd_rid = RID()
 		_interaction = null
+		_whitecap_map.texture_rd_rid = RID()
+		_whitecap = null
 		# Null when the ocean was disabled for lack of a RenderingDevice.
 		if _surface_queries != null:
 			_surface_queries.retire()

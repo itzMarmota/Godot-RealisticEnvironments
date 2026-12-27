@@ -49,11 +49,30 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
   (`GREWaterSurface.set_query_wave_response()`, `GREBuoyantBody.wave_response`);
   the water inside the owner's own hull then comes from a rim around it, so a
   hull never feels the water it displaces and nothing builds up.
-- **Wake foam.** Hulls churn up foam on the same window: around the waterline
-  and in a trail behind them, denser the faster they move through the water
-  (not the deeper they sit), plus foam where wake crests grow steep. It drifts
-  with the surface drift and fades over about 8 s, and it is drawn as the
-  whitecaps are (lace, roughness, light), so `foam_intensity` scales it too.
+- **Whitecaps.** Each FFT band tracks increasing compression near a crest.
+  The band period and local wind control the active front. Slower residue
+  decays with `foam_lifetime`. The two histories move in whole texels with
+  fractional drift applied on display. The lace follows the same current.
+- **Wake foam.** Waterline inflow, separation, steep wake waves, falling
+  sheets and deck runoff entrain air. The nearest ship uses the 3D solver's
+  hull and incident water velocities. Other hulls use a moving superellipse.
+  Two drifting fields represent deeper and shallower air. They spread,
+  scatter light below the reflective surface and feed foam as they empty.
+  Surface residue decays with an 8 s time constant. This is a visual model
+  with no pressure or buoyancy feedback.
+- **Wet foam.** Returning sheets, outflow and hull shear carry horizontal
+  momentum. A drifting grid transports surface foam and submerged air with
+  conservative face fluxes. Pressure, cohesion, viscosity and drag shape
+  the patches. An approximate alternating circulation at the afterbody
+  depends on distance travelled through water, beam and immersion. It
+  adds no foam. Local velocities slide on the displaced FFT and wake
+  surface. The texture follows the same flow with bounded stretching.
+- **Foam coverage.** Independent sources cover the area left open by the
+  others. An active roller and its own residue occupy the same patch, so
+  only the larger coverage counts. The sea and the foot of the 3D sheet
+  share a calibrated three-scale pattern. Its contrast decreases as the
+  detail becomes unresolved. Thin-film opacity is applied separately.
+  The calibration assumes the supplied `foam_detail.png` with mipmaps.
 - **Open hulls, deck green water and local 3D MLS-MPM fluid.** The water skips
   pixels a `GREWaterMask` lid marks in the stencil buffer (see `gre_core`), and
   also masks out open-ocean waves inside the 3D hull cavity of nearby hulls
@@ -77,6 +96,23 @@ Requires `gre_core` and a `RenderingDevice` (Forward+). Without one
   follow gravity and wind and leave foam on re-entry. Entrained air travels
   with the sheets and the deck flow. Open-ocean particles are not seeded
   above the deck. The deck solver handles pooled water independently.
+- **Hull shape and breaking waves.** Once per physics tick the GPU estimates
+  the outer hull slope at the incident wave surface from a 5×5 neighborhood
+  of hull bottom heights. The local hull velocity (including pitch and roll)
+  relative to the water controls the impact. Fine bows split the flow along
+  the sides, steep faces drive water up, and flared sides throw it outward
+  as the bow plunges. Foam forms along the contact line. Low sheets stay
+  together longer than rising tips. This uses the existing hull bake and
+  needs no ship presets. If the height map is unavailable, the 3D hull
+  distance field supplies a coarser normal.
+- **From bow wave to wake.** A rising sheet curls outward as it leaves the
+  hull. Its base follows the displaced sea and blends into the wave slopes
+  and foam at the same point. A falling lip can throw up a second burst of
+  fine spray. With interactive waves enabled, each landing sends a small
+  ripple through the wave solver. The same particle then tracks white water
+  sliding along the surface for up to 0.95 s, leaving longer-lived foam
+  behind. With `interaction_map_size` off, the local sheet still curls
+  and breaks but leaves no ripples or foam on the sea.
 - **Fine spray.** Breaking tips also emit windborne mist and small droplets.
   A GPU ring holds up to 32,768 tracers. Mist expands and follows the wind
   faster than the heavier droplets. Both are drawn at viewport resolution
@@ -115,13 +151,31 @@ The sea lies at `water_level`. The node's own transform is ignored.
 
 From code: `get_wind_speed()` and `get_wind_direction_degrees()` give the wind
 the waves follow. `get_water_material()` returns the material actually used. To
-show single shading terms, set its `water_debug_view` uniform (1–18) at
+show single shading terms, set its `water_debug_view` uniform (1–29) at
 runtime; 16 and 17 show the interactive waves' height and slopes, 18 their
 foam. Call `set_interaction_debug_view(deck_mode, fluid_mode)` to inspect the
 underlying deck SWE / hull topography (`deck_mode` 0–3) and 3D MLS-MPM splats,
 normals and depth (`fluid_mode` 0–4). Mode 5 isolates the rear sheet. Mode 6
 marks a single layer in cyan and overlap in gold. Mode 1 shows fine droplets
 in orange and mist in white. Modes 2–6 hide these tracers.
+
+Use `set_foam_debug_sources(whitecaps, entry, separation, crests, deposits, delayed_rise, wet_transport)`
+to isolate natural whitecaps, incident flow, separation, steep wake crests
+and returning liquid. Turning off delayed rise releases the air immediately.
+Disable wet transport to keep drift and air diffusion alone. All seven
+default to true. Changing the last six resets the wake, flow and air
+on the next tick. Hiding whitecaps only affects drawing.
+
+| Water view | Meaning |
+| --- | --- |
+| 19 | Natural whitecaps before intensity and detail |
+| 20 / 21 / 22 | Active front, exposed residue, entrained air this tick at 12× |
+| 23 / 24 / 11 | Target area, filtered area, weight after opacity |
+| 25 | Horizontal FFT orbital velocity without drift. Red and green encode X and Z from −2 to +2 m/s, blue reaches full at 2 m/s. |
+| 26 | Natural foam generated per cascade update, before accumulation, shown at 12× |
+| 27 | Total submerged air before release |
+| 28 | Residual horizontal flow. Red and green indicate X/Z direction. Brightness scales with speed. |
+| 29 | Signed horizontal curl. Orange and blue show opposite rotations. |
 
 ### Water queries
 
@@ -170,6 +224,10 @@ frame.
 - Green-water deck overtopping and sloshing are simulated on up to 4 nearby
   ships; the local Narrow-Band GPU MLS-MPM 3D fluid domain tracks the closest
   active ship with a `GREHullTopography`.
+- Curl and re-entry are visual approximations. The local fluid uses incident
+  waves for launch and the displaced sea for rendering, so the bow wave
+  cannot repeatedly launch itself. As with other interactive waves, only
+  bodies that opt in can feel the resulting ripples.
 - Spray and deck water are visual approximations. Spray refracts nearby
   opaque geometry and blends over the rendered sea. Each sheet uses two
   thirds of the viewport dimensions, capped at 1600 × 900. Samples within

@@ -66,7 +66,7 @@ vec3 water_subsurface_reflectance() {
 	return (0.0949 + 0.0794 * u) * u;
 }
 
-/* Cascade i's wave slope (gradient of the height) at a rest position, from mip lod. */
+/* Cascade i's slope xy at a rest position, from mip lod. */
 vec2 cascade_slope(uint i, vec2 rest_xz, float lod) {
 	vec4 scales = map_scales[i];
 	vec4 blend_state = spectrum_blend_states[i];
@@ -76,7 +76,8 @@ vec2 cascade_slope(uint i, vec2 rest_xz, float lod) {
 	// Uniform branch: the pending spectrum is only sampled during a crossfade.
 	if (blend_state.w > 0.0) {
 		coords.z = blend_state.y;
-		slope += mix(textureLod(normals_a, coords, lod).xy, textureLod(normals_b, coords, lod).xy, b_weight) * blend_state.w;
+		vec2 pending = mix(textureLod(normals_a, coords, lod).xy, textureLod(normals_b, coords, lod).xy, b_weight);
+		slope += pending * blend_state.w;
 	}
 	return slope;
 }

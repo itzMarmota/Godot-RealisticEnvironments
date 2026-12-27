@@ -3,15 +3,16 @@
  * hulls' footprints.
  *
  * Godot does not track include dependencies: after editing this file, reimport
- * interaction_source.glsl, interaction_output.glsl, interaction_foam.glsl and
- * surface_query.glsl.
+ * interaction_source.glsl, interaction_output.glsl, interaction_foam.glsl,
+ * surface_query.glsl and deck_swe.glsl.
  */
 
 // A hull (GREOceanInteraction._write_hulls()): its footprint now and one step earlier,
 // moved along with the water since. Each pose is centre (x, z) and length axis (x, z,
 // unit), each shape half length, half beam, superellipse exponent and depth (m, times
-// the wave strength). foam.x is the foam coverage its speed through the water churns
-// up (interaction_foam.glsl); yzw unused.
+// the wave strength). foam.x scales the approximate waterline flux, zero if a
+// resolved waterline already supplied it (interaction_foam.glsl). yz are the
+// two integrated separation pulses (m/s). w selects the advancing end.
 struct InteractionHull {
 	vec4 pose;
 	vec4 shape;

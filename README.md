@@ -102,10 +102,22 @@ sandbox with preset camera angles, bow-drop triggers, pause/slow-motion and
 underlying simulation debug render views. In that scene, press **B** to
 plunge the bow, **Space** to pause and **F2** to cycle views. Move **Foam**
 to 0 to compare the same splash with and without foam. **Fine Spray** independently
-adjusts mist and fine droplets, even while paused. Try the rowboat at 8 m/s in
-calm seas and watch the spray drift past the hull from the side. For overlapping
+adjusts mist and fine droplets, even while paused. In calm seas, set cruise to
+8 m/s and switch between the rowboat and the caravel. Press **B** on each
+to compare the outward fan and the height of the water along the bow. In side
+view, use slow motion to follow a curling lip as it lands and leaves a band
+of white water along the hull. For overlapping
 sheets, use **3D Rear Sheet** to isolate the second surface or **3D Overlap**
 to distinguish single layers (cyan) from overlaps (gold).
+
+Use **Entry** and **Separation** to isolate the two waterline sources.
+Toggle **Wet transport** and compare **Wake Foam**, **Wet Flow** and
+**Wake Curl** for the shape, velocity and rotation of the trail.
+Watch **Submerged Air** and toggle **Delayed rise** to compare with immediate release. Each
+change clears the old trail on the next physics tick. Compare **Target Area**,
+**Filtered Area** and **Foam Weight** to see what the shader does to the
+coverage. See the [foam replay guide](docs/foam-replay.md) for reproducible
+captures, GPU timings and the coverage test.
 
 | Input | Action |
 | --- | --- |

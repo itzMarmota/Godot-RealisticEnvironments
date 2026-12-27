@@ -98,13 +98,10 @@ uniform float clear_roughness : hint_range(0.0, 1.0) = 0.10; // calm water's mic
 // (GREOceanSystem.short_wave_slope_scale): x along the wind, y across it. Cox and Munk found
 // them steeper along the wind, so glints stretch along it.
 uniform vec2 short_wave_slope_variance = vec2(0.0);
-// Unit world (x, z) direction the wind blows toward.
-uniform vec2 wind_direction = vec2(0.0, 1.0);
 uniform float foam_roughness : hint_range(0.0, 1.0) = 0.24;
 uniform float normal_scale : hint_range(0.0, 2.0) = 1.0; // multiplies every wave slope (GREOceanSystem.normal_scale; 1 = physical)
 uniform float foam_intensity : hint_range(0.0, 4.0) = 1.0; // multiplies the wave foam coverage
-// Foam pattern with uniformly distributed values (textures/generate_foam_detail.py): foam
-// shows where pattern > 1 - coverage, which covers exactly `coverage` of the area.
+// Source ranks for foam_coverage.gdshaderinc (textures/generate_foam_detail.py).
 uniform sampler2D foam_detail : hint_default_white, filter_linear_mipmap, repeat_enable;
 uniform float foam_detail_tile_size = 3.0; // meters per pattern tile
 uniform vec4 sky_top_color : source_color = vec4(0.12, 0.42, 0.78, 1.0);
@@ -164,7 +161,7 @@ uniform float aerial_max_distance = 1.0;
 uniform float sky_reflection_strength : hint_range(0.0, 2.0) = 1.0;
 uniform float sky_reflection_f0 : hint_range(0.0, 0.12) = 0.02;
 uniform float sun_specular_strength : hint_range(0.0, 4.0) = 1.0;
-uniform int water_debug_view : hint_range(0, 18) = 0;
+uniform int water_debug_view : hint_range(0, 29) = 0;
 // The camera's exposure (CameraAttributes.exposure_multiplier, or the world's), set
 // every frame by GREOceanSystem. The reflections are summed pre-exposed, as the sky source's
 // clouds and atmosphere and the planar reflection are stored, and EMISSION (which Godot
@@ -226,12 +223,23 @@ uniform vec4 wave_frame_blends[MAX_CASCADES]; // x: weight of map B (GREOceanSys
 // (height, slope x, slope z, squared slope) at rest positions, full mips.
 uniform bool interaction_enabled = false;
 uniform sampler2D interaction_map : filter_linear_mipmap_anisotropic, repeat_enable;
-// The foam hulls churn up, on the same window: x = coverage, full mips; its foam lies
+// The foam hulls churn up, on the same window: combined, active, submerged air, source; its foam lies
 // interaction_foam_offset (m) past the cells (the drift within a cell), so it moves
 // smoothly (GREOceanInteraction.get_foam_offset()).
 uniform sampler2D interaction_foam_map : filter_linear_mipmap_anisotropic, repeat_enable;
+// Unfiltered by mips: velocities are signed, and the transported
+// detail vanishes before its cell footprint becomes subpixel.
+uniform sampler2D interaction_flow_map : filter_linear, repeat_enable;
 uniform vec2 interaction_foam_offset = vec2(0.0);
 uniform vec4 interaction_window = vec4(0.0, 0.0, 1.0, 1.0); // centre x, z, half size (m), 1 / size (1/m)
+// World-space 1 km far whitecap clipmap: (total coverage, active front, flow_vx, flow_vz).
+uniform bool whitecap_enabled = false;
+uniform sampler2D whitecap_map : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform vec4 whitecap_window = vec4(0.0, 0.0, 1.0, 1.0);
+uniform vec2 whitecap_foam_offset = vec2(0.0);
+uniform float foam_flow_time = 0.0;
+uniform float foam_wind_speed = 0.0;
+uniform float foam_whitecap_threshold = 0.28;
 
 // 3D ship hull cavity masks (GREOceanDeckWater): discards unperturbed open-ocean fragments
 // inside a ship's 3D hull shell above its outer keel so waves never slice horizontally
@@ -244,6 +252,7 @@ uniform vec2 hull_height_limits[MAX_HULL_MASKS]; // x = max structural y +headro
 uniform sampler2DArray hull_topography : filter_linear, repeat_disable;
 
 varying float foam_factor;
+varying float foam_active;
 // Flat (uncurved) world position of the displaced surface.
 varying vec3 water_world_position;
 // Macro-scale horizontal compression (1 - J) from large cascades: positive at crests, negative at troughs.
@@ -263,6 +272,7 @@ varying vec4 underwater_view_transmission;
 varying float seen_from_below;
 
 #include "res://addons/gre_ocean_system/shaders/spatial/ocean_common.gdshaderinc"
+#include "res://addons/gre_ocean_system/shaders/spatial/foam_coverage.gdshaderinc"
 
 /*
  * How far the water at world XZ is drawn below the plane touching the sphere under
@@ -1293,16 +1303,16 @@ void fragment() {
 	float footprint_width = max(footprint_minor, footprint_major / float(footprint_taps));
 
 	vec2 gradient = vec2(0.0);
-	float foam_signal = 0.0;
 	// 2x2 slope covariance (var_xx, var_zz, cov_xz) inside the pixel footprint, over all cascades.
 	vec3 slope_cov = vec3(0.0);
 	float slope_variance = 0.0;
 	foam_factor = 0.0;
+	foam_active = 0.0;
 	vec3 world_normal = vec3(0.0, 1.0, 0.0);
 	// The interactive waves over the pixel footprint (height, slopes, squared slope), and
 	// the foam hulls churned up there.
 	vec4 interaction = vec4(0.0);
-	float interaction_foam = 0.0;
+	vec4 wake_foam = vec4(0.0);
 	float sky_reflection_amount = 0.0;
 	vec3 reflected_sky_color = vec3(0.0);
 	float sun_specular_amount = 0.0;
@@ -1332,7 +1342,6 @@ void fragment() {
 			vec4 active_sample = sample_normal_layer(tile_uv, blend_state.x, tile_axis, footprint_taps, lod, variance_weight, bilinear_weight, b_weight, active_cov);
 			vec2 cascade_gradient = active_sample.xy * blend_state.z;
 			vec3 cascade_cov = active_cov * (blend_state.z * blend_state.z);
-			float cascade_foam = active_sample.w;
 			// Uniform branch: the pending spectrum is only sampled during a crossfade.
 			if (blend_state.w > 0.0) {
 				vec3 pending_cov;
@@ -1340,8 +1349,6 @@ void fragment() {
 				cascade_gradient += pending_sample.xy * blend_state.w;
 				// The two spectra are independent, so their covariances add with squared weights.
 				cascade_cov += pending_cov * (blend_state.w * blend_state.w);
-				// Foam is a non-negative mask, so it crossfades linearly rather than by equal power.
-				cascade_foam = mix(active_sample.w, pending_sample.w, blend_state.w / (blend_state.z + blend_state.w));
 			}
 			// Long-wave straining: short waves riding on compressed large crests steepen,
 			// while stretched troughs smooth them slightly.
@@ -1352,53 +1359,69 @@ void fragment() {
 			}
 			gradient += cascade_gradient;
 			slope_cov += cascade_cov;
-			foam_signal += cascade_foam;
 		}
 
 	}
+	float near_fade = 0.0;
 	if (interaction_enabled) {
 		// Filtered over the pixel footprint (anisotropic), so the mean slope and the
 		// slope variance it hides come out as for the cascades.
 		float scale = interaction_window.w;
 		interaction = textureGrad(interaction_map, UV * scale, uv_dx * scale, uv_dy * scale);
-		float fade = interaction_fade(UV);
-		gradient += interaction.yz * fade;
-		float iv = max(interaction.w - dot(interaction.yz, interaction.yz), 0.0) * fade;
+		near_fade = interaction_fade(UV);
+		gradient += interaction.yz * near_fade;
+		float iv = max(interaction.w - dot(interaction.yz, interaction.yz), 0.0) * near_fade;
 		slope_cov += vec3(0.5 * iv, 0.5 * iv, 0.0);
-		interaction *= fade;
-		interaction_foam = textureGrad(interaction_foam_map, (UV - interaction_foam_offset) * scale, uv_dx * scale, uv_dy * scale).x * fade;
-		foam_signal += interaction_foam;
+		interaction *= near_fade;
+		wake_foam = textureGrad(interaction_foam_map, (UV - interaction_foam_offset) * scale, uv_dx * scale, uv_dy * scale);
 	}
-	// Foam is coverage (fft_unpack.glsl, interaction_foam.glsl), so its mips hold the
-	// covered share of each texel: right at every distance, with no fade.
-	foam_factor = saturate(foam_signal * foam_intensity);
+	// Far 1 km world-space whitecap clipmap + horizon analytical fallback (>1 km).
+	float far_cov = 0.0;
+	float far_front = 0.0;
+	vec2 far_flow = vec2(0.0);
+	if (show_whitecaps) {
+		float horizon_wc = saturate((wave_compression - foam_whitecap_threshold) * 1.55) * smoothstep(3.0, 12.0, foam_wind_speed) * 0.60;
+		if (whitecap_enabled) {
+			vec2 wc_off = abs(UV - whitecap_window.xy) / max(whitecap_window.z, 1e-4);
+			float wc_fade = 1.0 - smoothstep(0.80, 1.0, max(wc_off.x, wc_off.y));
+			float wc_scale = whitecap_window.w;
+			vec4 wc_sample = textureGrad(whitecap_map, (UV - whitecap_foam_offset) * wc_scale, uv_dx * wc_scale, uv_dy * wc_scale);
+			far_cov = mix(horizon_wc, wc_sample.r, wc_fade);
+			far_front = wc_sample.g * wc_fade;
+			far_flow = wc_sample.ba * wc_fade;
+		} else {
+			far_cov = horizon_wc;
+		}
+	}
+	float natural_foam = far_cov;
+	vec4 local_flow = vec4(0.0);
+	vec2 flow_uv = (UV - interaction_foam_offset) * interaction_window.w;
+	if (interaction_enabled && (wake_foam.r > 0.0001 || water_debug_view >= 28)) {
+		local_flow = textureLod(interaction_flow_map, flow_uv, 0.0);
+	}
+	// Seamless handoff between the 128 m unified near wet-foam window and the 1 km far whitecap ring.
+	float combined_cov = mix(far_cov, wake_foam.r, near_fade);
+	float combined_front = mix(far_front, wake_foam.g, near_fade);
+	vec2 foam_vel = mix(far_flow, local_flow.xy, near_fade);
+	float foam_coverage = saturate(combined_cov * foam_intensity);
+	float stage_a = saturate(combined_front * foam_intensity);
 	if (num_cascades > 0 || interaction_enabled) {
 		gradient *= normal_scale;
 		slope_cov *= normal_scale * normal_scale;
 		slope_variance = slope_cov.x + slope_cov.y;
 		world_normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
 	}
+	float detail_lod = log2(max(footprint_major * float(textureSize(foam_detail, 0).x) / max(foam_detail_tile_size, 0.01), 1.0));
+	float revealed_residue = foam_area_flow(UV, detail_lod, foam_coverage, foam_vel, foam_flow_time);
+	float revealed_active = foam_area_flow(UV * 1.15 + vec2(0.19, 0.43), detail_lod, stage_a, foam_vel * 1.2, foam_flow_time);
+	float revealed_foam = max(revealed_residue, revealed_active);
+	foam_factor = revealed_foam * foam_opacity(foam_coverage, stage_a);
+	foam_active = saturate(revealed_active * smoothstep(0.04, 0.50, stage_a));
+	// Perturb lighting normal with high-frequency foam relief (strongest on thick Stage A crests).
+	vec2 foam_bump = foam_micro_normal(UV, detail_lod, foam_active * 0.44 + foam_factor * 0.14);
+	world_normal = normalize(world_normal + vec3(foam_bump.x, 0.0, foam_bump.y));
 	world_normal = earth_curvature_tilt(world_normal, water_world_position.xz, CAMERA_POSITION_WORLD);
 	NORMAL = (VIEW_MATRIX * vec4(world_normal, 0.0)).xyz;
-	float foam_coverage = foam_factor;
-	// Reveal the coverage as multi-scale foam lace with wind-aligned Langmuir streaks:
-	// fine lace + non-commensurate mid-scale breakup + downwind-stretched windrows.
-	float detail_texels = footprint_major / foam_detail_tile_size * float(textureSize(foam_detail, 0).x);
-	float detail_lod = log2(max(detail_texels, 1.0));
-	float detail_fine = textureLod(foam_detail, UV / foam_detail_tile_size, detail_lod).r;
-	float detail_mid = textureLod(foam_detail, (UV * 0.27 + vec2(0.37, 0.71)) / foam_detail_tile_size, max(detail_lod - 1.9, 0.0)).r;
-	vec2 wind_perp = vec2(-wind_direction.y, wind_direction.x);
-	vec2 windrow_uv = vec2(dot(UV, wind_direction) * 0.08, dot(UV, wind_perp) * 0.35) / foam_detail_tile_size;
-	float detail_streak = textureLod(foam_detail, windrow_uv, max(detail_lod - 2.0, 0.0)).r;
-	// Blend fine lace with mid-scale breakup and windrows (streaks strongest in trailing thin foam).
-	float streak_weight = (1.0 - foam_coverage) * 0.28;
-	float detail = mix(mix(detail_fine, detail_mid, 0.25), detail_streak, streak_weight);
-	const float FOAM_EDGE = 0.12;
-	float foam_threshold = (1.0 - foam_coverage) * (1.0 + FOAM_EDGE) - FOAM_EDGE;
-	float revealed_foam = smoothstep(foam_threshold, foam_threshold + FOAM_EDGE, detail);
-	// Thin foam (low coverage: old or barely formed) is translucent, dense foam opaque.
-	float foam_opacity = mix(0.35, 1.0, foam_coverage);
-	foam_factor = mix(revealed_foam, foam_coverage, saturate(detail_lod * 0.25)) * foam_opacity;
 
 	vec3 drawn_position = water_world_position - vec3(0.0, earth_curvature_drop(water_world_position.xz, CAMERA_POSITION_WORLD), 0.0);
 	vec3 view_direction_world = safe_normalize_vec3(CAMERA_POSITION_WORLD - drawn_position, vec3(0.0, 0.0, 1.0));
@@ -1525,8 +1548,7 @@ void fragment() {
 		}
 	}
 	body_albedo *= vec3(1.0) - water_transmittance;
-	// Bubble cells (low pattern values) are a little darker than the lace between them.
-	vec3 base_albedo = mix(body_albedo, foam_color.rgb * mix(0.75, 1.0, detail), foam_factor);
+	vec3 base_albedo = mix(body_albedo, foam_color.rgb, foam_factor);
 	sky_reflection_amount = saturate(sky_reflection_strength * sky_fresnel * clear_water_mask);
 	// The highlight itself is lit in light(); this copy (per unit of sun irradiance) is for the debug view.
 	sun_specular_amount = water_specular_brdf_anisotropic(world_normal, view_direction_world, sun_dir, aniso_tangent, clear_alpha) * saturate(dot(world_normal, sun_dir));
@@ -1673,7 +1695,47 @@ void fragment() {
 		} else if (water_debug_view == 17) {
 			debug_color = vec3(abs(interaction.yz) * 4.0, 0.0); // interactive waves' slopes along x (red) and z (green)
 		} else if (water_debug_view == 18) {
-			debug_color = vec3(interaction_foam); // the foam hulls churned up (coverage)
+			debug_color = vec3(wake_foam.r * near_fade);
+		} else if (water_debug_view == 19) {
+			debug_color = vec3(natural_foam);
+		} else if (water_debug_view == 20) {
+			debug_color = vec3(combined_front); // active Stage A white water
+		} else if (water_debug_view == 21) {
+			debug_color = vec3(max(combined_cov - combined_front, 0.0)); // exposed Stage B residue
+		} else if (water_debug_view == 22) {
+			debug_color = vec3(saturate(12.0 * wake_foam.a * near_fade)); // entrained this tick
+		} else if (water_debug_view == 23) {
+			debug_color = vec3(foam_coverage);
+		} else if (water_debug_view == 24) {
+			debug_color = vec3(revealed_foam);
+		} else if (water_debug_view == 25) {
+			// FFT orbital velocity, before the mean drift. Match the query A/B clock.
+			vec2 flow = vec2(0.0);
+			for (int i = 0; i < num_cascades; ++i) {
+				vec4 blend = spectrum_blend_states[i];
+				vec3 coords = vec3(UV * map_scales[i].xy, blend.x);
+				vec2 d = (textureLod(displacements_b, coords, 0.0).xz - textureLod(displacements_a, coords, 0.0).xz) * blend.z;
+				if (blend.w > 0.0) {
+					coords.z = blend.y;
+					d += (textureLod(displacements_b, coords, 0.0).xz - textureLod(displacements_a, coords, 0.0).xz) * blend.w;
+				}
+				flow += d * (wave_frame_blends[i].y * map_scales[i].z);
+			}
+			debug_color = vec3(0.5 + flow * 0.25, length(flow) * 0.5);
+		} else if (water_debug_view == 26) {
+			debug_color = vec3(saturate(wave_compression * 1.5), saturate(-wave_compression * 1.5), 0.0);
+		} else if (water_debug_view == 27) {
+			debug_color = vec3(foam_active);
+		} else if (water_debug_view == 28) {
+			float speed = length(foam_vel);
+			debug_color = vec3(0.5 + 0.5 * foam_vel / max(speed, 0.001), 1.0) * saturate(0.65 * speed);
+		} else if (water_debug_view == 29 && interaction_enabled) {
+			float step_uv = 1.0 / float(textureSize(interaction_flow_map, 0).x);
+			vec2 x = vec2(step_uv, 0.0);
+			float curl = textureLod(interaction_flow_map, flow_uv + x, 0.0).y - textureLod(interaction_flow_map, flow_uv - x, 0.0).y
+				- textureLod(interaction_flow_map, flow_uv + x.yx, 0.0).x + textureLod(interaction_flow_map, flow_uv - x.yx, 0.0).x;
+			curl *= 0.5 * interaction_window.w / step_uv * interaction_fade(UV);
+			debug_color = vec3(max(curl, 0.0), 0.35 * abs(curl), max(-curl, 0.0));
 		}
 		// Shown unlit, so the scene's lighting does not scale the values.
 		ALBEDO = vec3(0.0);
@@ -1723,7 +1785,7 @@ void fragment() {
 					2.0 / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y), interleaved_gradient_noise(FRAGCOORD.xy));
 		vec3 reflected_water = underwater_path_light(reflect(toward_surface, -world_normal), 0.0, 1.0e6, underwater_irradiance, uw_light_dir, uw_light_vis);
 		vec3 water_light = (inside_fresnel * (1.0 - foam_factor) * reflected_water * path_transmittance + inscatter) * scene_exposure;
-		ALBEDO = foam_color.rgb * mix(0.75, 1.0, detail) * foam_factor * path_transmittance;
+		ALBEDO = foam_color.rgb * foam_factor * path_transmittance;
 		METALLIC = 0.0;
 		ROUGHNESS = mix(effective_reflection_roughness, foam_roughness, foam_factor);
 		SPECULAR = 0.0;
@@ -1824,8 +1886,9 @@ void light() {
 	if (seen_from_below > 0.5) {
 		// Seen from below (fragment()): foam lit through from above, and the light seen
 		// through the surface, dimmed by the water between (its own light is EMISSION).
+		float foam_trans = FOAM_TRANSMISSION * mix(0.65, 1.35, foam_active);
 		float foam_light = max(no_l + FOAM_WRAP, 0.0) / (1.0 + FOAM_WRAP)
-			+ FOAM_TRANSMISSION * pow(max(dot(-VIEW, LIGHT), 0.0), FOAM_TRANSMISSION_POWER);
+			+ foam_trans * pow(max(dot(-VIEW, LIGHT), 0.0), FOAM_TRANSMISSION_POWER);
 		DIFFUSE_LIGHT += LIGHT_COLOR * ATTENUATION * foam_light / PI;
 		if (no_l > 0.0) {
 			SPECULAR_LIGHT += LIGHT_COLOR * ATTENUATION * (no_l / PI) * water_transmission_btdf(NORMAL, VIEW, LIGHT, ROUGHNESS)
@@ -1847,8 +1910,9 @@ void light() {
 		// Foam: a layer of bubbles that scatters light through its volume, so facets
 		// turned away from the light still get some (wrapped diffuse), and light from
 		// behind shines through toward the viewer.
+		float foam_trans = FOAM_TRANSMISSION * mix(0.65, 1.35, foam_active);
 		float foam_light = max(no_l + FOAM_WRAP, 0.0) / (1.0 + FOAM_WRAP)
-			+ FOAM_TRANSMISSION * pow(max(dot(-VIEW, LIGHT), 0.0), FOAM_TRANSMISSION_POWER);
+			+ foam_trans * pow(max(dot(-VIEW, LIGHT), 0.0), FOAM_TRANSMISSION_POWER);
 		DIFFUSE_LIGHT += direct_lit * mix(body_light, foam_light, foam_factor) / PI;
 		// Light that crossed a wave crest and scatters toward the eye. Not scaled by albedo
 		// or wave_shadow (crest_light_path already measures the light path through the crest).

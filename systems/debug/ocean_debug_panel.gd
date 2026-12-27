@@ -219,10 +219,31 @@ func _add_ocean_controls(parent : VBoxContainer) -> void:
 			water.foam_roughness = value
 	)
 
-	var foam_intensity := _add_float_row(parent, "Foam Intensity", "Multiplies the wave foam coverage (per-cascade whitecap, generation and lifetime are in the cascade tabs).", 0.0, 4.0, 0.01, true)
+	var foam_intensity := _add_float_row(parent, "Foam Intensity", "Multiplies whitecap, wake, spray and deck foam coverage.", 0.0, 4.0, 0.01, true)
 	foam_intensity.value_changed.connect(func(value : float) -> void:
 		if not _is_syncing and water:
 			water.foam_intensity = value
+	)
+
+	var whitecap_threshold := _add_float_row(parent, "Whitecap Threshold", "Combined horizontal compression (1 - J) above which natural crests break into whitecaps.", 0.0, 1.5, 0.01, false)
+	whitecap_threshold.name = "WhitecapThreshold"
+	whitecap_threshold.value_changed.connect(func(value : float) -> void:
+		if not _is_syncing and water:
+			water.whitecap_threshold = value
+	)
+
+	var whitecap_generation := _add_float_row(parent, "Whitecap Generation", "Injection rate of natural whitecaps past Whitecap Threshold.", 0.0, 40.0, 0.1, true)
+	whitecap_generation.name = "WhitecapGeneration"
+	whitecap_generation.value_changed.connect(func(value : float) -> void:
+		if not _is_syncing and water:
+			water.whitecap_generation = value
+	)
+
+	var whitecap_lifetime := _add_float_row(parent, "Whitecap Lifetime", "Seconds for Stage B natural whitecap residue to decay to 1/e.", 0.2, 30.0, 0.1, true)
+	whitecap_lifetime.name = "WhitecapLifetime"
+	whitecap_lifetime.value_changed.connect(func(value : float) -> void:
+		if not _is_syncing and water:
+			water.whitecap_lifetime = value
 	)
 
 	var deck_water_intensity := _add_float_row(parent, "Deck Water Intensity", "Strength of green-water overtopping, deck sloshing and hull slamming wave run-up on concave ship decks (1 = physical, 0 = off).", 0.0, 4.0, 0.01, true)
@@ -468,10 +489,6 @@ func _add_cascade_tabs(parent : VBoxContainer) -> void:
 		var tab := _add_scroll_tab(tabs, "Cascade %d" % (i + 1))
 
 		_add_bound_param(tab, "Tile Length", "Size (m) of the repeating tile; the cascade draws waves up to a sixth of it.", params.tile_length, 1.0, 10000.0, 1.0, func(value : float) -> void: params.tile_length = value, true)
-		tab.add_child(HSeparator.new())
-		_add_bound_param(tab, "Whitecap", "Foam forms where the rendered surface's Jacobian is below this (1 flat, 0 folding). Higher puts foam on gentler crests.", params.whitecap, -1.0, 1.5, 0.01, func(value : float) -> void: params.whitecap = value)
-		_add_bound_param(tab, "Foam Generation", "Coverage added per second per unit of Jacobian below whitecap.", params.foam_generation, 0.0, 100.0, 0.1, func(value : float) -> void: params.foam_generation = value, true)
-		_add_bound_param(tab, "Foam Lifetime", "Seconds for foam to fade to 1/e after its crest passes.", params.foam_lifetime, 0.05, 30.0, 0.05, func(value : float) -> void: params.foam_lifetime = value, true)
 
 
 ## A scrolling tab named name in tabs; returns its content column.
@@ -511,6 +528,9 @@ func _populate_values() -> void:
 	_set_named_spin("WaterClearRoughness", water.clear_roughness)
 	_set_named_spin("WaterFoamRoughness", water.foam_roughness)
 	_set_named_spin("FoamIntensity", water.foam_intensity)
+	_set_named_spin("WhitecapThreshold", water.whitecap_threshold)
+	_set_named_spin("WhitecapGeneration", water.whitecap_generation)
+	_set_named_spin("WhitecapLifetime", water.whitecap_lifetime)
 	_set_named_spin("SkyReflectionStrength", water.sky_reflection_strength)
 	_set_named_spin("SunSpecularStrength", water.sun_specular_strength)
 	_set_named_spin("MeshBaseCellSize", water.mesh_base_cell_size)

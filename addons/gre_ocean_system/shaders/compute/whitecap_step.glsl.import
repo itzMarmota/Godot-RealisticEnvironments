@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dr1tm7h48a8p6"
+path="res://.godot/imported/whitecap_step.glsl-5bf3ff39e000116233e9feb782bf377a.res"
+
+[deps]
+
+source_file="res://addons/gre_ocean_system/shaders/compute/whitecap_step.glsl"
+dest_files=["res://.godot/imported/whitecap_step.glsl-5bf3ff39e000116233e9feb782bf377a.res"]
+
+[params]
+

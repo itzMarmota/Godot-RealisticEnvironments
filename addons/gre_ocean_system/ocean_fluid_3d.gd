@@ -1,7 +1,8 @@
 class_name GREOceanFluid3D extends RefCounted
 ## Local Narrow-Band GPU MLS-MPM (Hu et al. SIGGRAPH 2018) 3D liquid solver coupled to
 ## the multi-cascade FFT ocean surface (Chentanez & Muller 2015; Ferstl et al. 2016) and
-## a GPU-baked 3D solid hull Signed Distance Field, rendered via Screen-Space Fluid
+## a GPU-baked 3D solid hull Signed Distance Field. A filtered waterline section
+## sets the run-up and spreading of breaking sheets, rendered via Screen-Space Fluid
 ## Rendering with two depth peels, anisotropic ellipsoid splats and local plane
 ## fits for smooth normals. Smaller airborne tracers use instanced
 ## full-resolution quads so filtering cannot merge them into sheets (internal).
@@ -26,6 +27,8 @@ const CAMERA_BUFFER_BYTES := 144 # 2 mat4s (128) + 1 vec4 (16)
 const MAX_CASCADES := 8
 const CASCADE_BUFFER_BYTES := MAX_CASCADES * GREOceanSurfaceQueries.FLOATS_PER_CASCADE * 4
 const SUBSTEPS := 3
+const _FIRST_PASSES := [0, 7, 1, 2, 3, 4]
+const _REPEAT_PASSES := [0, 1, 2, 3, 4]
 const RENDER_PRIORITY := -18
 const MIN_SURFACE_SIZE := Vector2i(64, 64)
 const MAX_SURFACE_SIZE := Vector2i(1600, 900)
@@ -33,6 +36,8 @@ const MAX_SURFACE_SIZE := Vector2i(1600, 900)
 ## Check context.failed after init_gpu().
 var context : GRERenderingContext
 var _surface_texture : Texture2DRD
+var _contact_texture : Texture2DRD
+var _contact_grid := Vector3.ZERO
 var _sheet_gap := 0.0
 var _sheet_materials : Array[ShaderMaterial] = []
 var _depth_material : ShaderMaterial
@@ -116,7 +121,8 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial, deck_w
 	_freelist_buffer = context.create_storage_buffer(16 + MAX_PARTICLES * 4)
 	_grid_atomic_buffer = context.create_storage_buffer(GRID_CELLS * 16)
 	_grid_vel_buffer = context.create_storage_buffer(GRID_CELLS * 16)
-	_ocean_col_buffer = context.create_storage_buffer(NX * NZ * 32)
+	# Two vec4s of FFT/interaction data plus one vec4 of waterline response per column.
+	_ocean_col_buffer = context.create_storage_buffer(NX * NZ * 48)
 	_render_elem_buffer = context.create_storage_buffer(MAX_PARTICLES * RENDER_ELEM_BYTES)
 	_camera_buffer = context.create_storage_buffer(CAMERA_BUFFER_BYTES)
 	_cascade_buffer = context.create_storage_buffer(CASCADE_BUFFER_BYTES)
@@ -138,6 +144,11 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial, deck_w
 		RenderingDevice.TEXTURE_TYPE_3D, RenderingDevice.DATA_FORMAT_R16_SFLOAT, sdf_sz,
 		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT)
 
+	# Share the solver's inverse-displacement lookup with both water sheets.
+	var contact_map := context.create_texture_rid(
+		RenderingDevice.TEXTURE_TYPE_2D, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT,
+		Vector3i(NX, NZ, 1),
+		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT)
 	var spray_map := context.create_texture_rid(
 		RenderingDevice.TEXTURE_TYPE_2D, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT,
 		Vector3i(SPRAY_MAP_SIZE, SPRAY_MAP_SIZE, 1),
@@ -189,10 +200,13 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial, deck_w
 		GRERenderingContext.sampled_uniform(8, _sdf_sampler, topo_array),
 		GRERenderingContext.buffer_uniform(9, _spray_buffer.rid),
 		GRERenderingContext.image_uniform(10, spray_map),
+		GRERenderingContext.image_uniform(11, contact_map),
 	], _mpm_shader, 0)
 	if context.failed:
 		return
 
+	_contact_texture = Texture2DRD.new()
+	_contact_texture.texture_rd_rid = contact_map
 	_surface_texture = Texture2DRD.new()
 	_ensure_surface_buffers(Vector2i(640, 360))
 	if context.failed:
@@ -206,6 +220,7 @@ func init_gpu(parent_node : Node3D, base_water_material : ShaderMaterial, deck_w
 		mat.render_priority = RENDER_PRIORITY + 1 - layer_index
 		mat.set_shader_parameter(&'fluid_surface_map', _surface_texture)
 		mat.set_shader_parameter(&'rear_sheet', layer_index == 1)
+		mat.set_shader_parameter(&'contact_map', _contact_texture)
 		GREOceanSystem.copy_shared_water_parameters(mat, base_water_material)
 		_sheet_materials.append(mat)
 	_sheet_materials[1].next_pass = _sheet_materials[0]
@@ -265,6 +280,8 @@ func release() -> void:
 	_spray_material = null
 	if _spray_texture != null:
 		_spray_texture.texture_rd_rid = RID()
+	if _contact_texture != null:
+		_contact_texture.texture_rd_rid = RID()
 	if _surface_texture != null:
 		_surface_texture.texture_rd_rid = RID()
 	if is_instance_valid(_quad_instance):
@@ -435,6 +452,7 @@ func step_physics(
 	var origin_y := floorf((hull_waterline.y - 0.42 * float(NY) * dx) * inv_dx) * dx
 	var origin_z := floorf((ship_pos.z - 0.5 * float(NZ) * dx) * inv_dx) * dx
 
+	_contact_grid = Vector3(origin_x, origin_z, dx)
 	var safe_dt := clampf(dt, 1e-5, 1.0 / 30.0)
 	var sub_dt := safe_dt / float(SUBSTEPS)
 	var gravity_mag := float(ProjectSettings.get_setting('physics/3d/default_gravity', 9.8))
@@ -460,10 +478,16 @@ func step_physics(
 	rd.compute_list_bind_uniform_set(cl, _mpm_set0, 0)
 	rd.compute_list_bind_uniform_set(cl, set1, 1)
 
+	# Feedback is consumed after the interaction window advances its foam.
+	var foam_offset := Vector2.ZERO
+	if interaction != null:
+		foam_offset = interaction.deposit_offset(dt, drift)
 	# One packed block per tick. Only the pass and substep flags vary.
 	var pc := GRERenderingContext.create_push_constant([
 		5, sub_dt, dx, inv_dx, origin_x, origin_y, origin_z, cascade_count, water_level,
 		wind_vel_xz.x, wind_vel_xz.y, 0, drift.x, drift.y, gravity_mag, seed_budget, _frame_index, safe_dt, SPRAY_CAPACITY,
+		foam_offset.x, foam_offset.y, interaction.foam_sources if interaction != null else 0,
+		maxf(primary.wave_strength, 0.0),
 	])
 	if reset:
 		# Initialize the free stack in parallel, avoiding a 10 MiB CPU upload on ship changes.
@@ -473,11 +497,18 @@ func step_physics(
 	for step_i in SUBSTEPS:
 		var flags := (1 if step_i == SUBSTEPS - 1 else 0) | (2 if is_warmup else 0) | (4 if step_i == 0 else 0)
 		pc.encode_u32(11 * 4, flags)
-		# Clear, P2G mass, P2G momentum, grid update + seed, G2P + render output.
-		for pass_index in 5:
+		# Cache the waterline response once after the first FFT column update.
+		# The three substeps see the same incident wave and hull pose.
+		for pass_index in (_FIRST_PASSES if step_i == 0 else _REPEAT_PASSES):
 			pc.encode_u32(0, pass_index)
 			rd.compute_list_set_push_constant(cl, pc, pc.size())
-			rd.compute_list_dispatch(cl, grid_groups if pass_index == 0 or pass_index == 3 else particle_groups, 1, 1)
+			var groups := particle_groups
+			if pass_index == 0 or pass_index == 3:
+				groups = grid_groups
+			elif pass_index == 7:
+				@warning_ignore("integer_division")
+				groups = (NX * NZ + 63) / 64
+			rd.compute_list_dispatch(cl, groups, 1, 1)
 			rd.compute_list_add_barrier(cl)
 
 	# Integrate secondary spray once, after all final G2P writes are visible.
@@ -486,6 +517,8 @@ func step_physics(
 	@warning_ignore("integer_division")
 	rd.compute_list_dispatch(cl, SPRAY_CAPACITY / 64, 1, 1)
 	rd.compute_list_end()
+	if interaction != null:
+		interaction.resolved_hull = primary
 	_has_simulated = true
 
 
@@ -563,6 +596,7 @@ func render_surface(
 	for mat in _sheet_materials:
 		mat.set_shader_parameter(&'fluid_time', time_sec)
 		mat.set_shader_parameter(&'sheet_gap', _sheet_gap)
+		mat.set_shader_parameter(&'contact_grid', _contact_grid)
 	_quad_instance.visible = true
 	_spray_instance.visible = fine_spray_intensity > 0.0 and _fluid_debug_mode <= 1
 	if _spray_instance.visible:

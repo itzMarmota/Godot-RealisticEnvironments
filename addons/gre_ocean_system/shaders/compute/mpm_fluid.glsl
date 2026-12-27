@@ -18,6 +18,7 @@
  *      + spray scale emission into FluidRenderBuffer.
  *   5: Initialize the recycled particle stack and fine spray pool.
  *   6: Advance windborne mist and fine droplets once per physics tick.
+ *   7: Fit the wetted hull at each FFT surface column once, before the first P2G.
  */
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -35,7 +36,7 @@ struct MpmParticle {
 	vec4 vel_info;  // xyz = world vel, w = disturbance / splash energy [0..1]
 	vec4 c0;        // APIC C column 0 (xyz), w = detached spray flight time (s)
 	vec4 c1;        // APIC C column 1 (xyz), w = entrained air fraction
-	vec4 c2;        // APIC C column 2 (xyz), w = unused
+	vec4 c2;        // APIC C column 2 (xyz), w = crest strength, negative for foam age after landing
 };
 
 struct FluidRenderElem {
@@ -52,7 +53,7 @@ layout(std430, set = 0, binding = 0) restrict readonly buffer MpmShipBuffer {
 	vec4 sdf_span;      // xyz = sdf3d_span (body space), w = hull_length
 	vec4 lin_vel_layer;    // xyz = ship world linear velocity, w = hull layer or -1
 	vec4 ang_vel_pad;      // xyz = ship world angular velocity
-	vec4 ship_origin;      // xyz = ship world origin, w = intensity_scale
+	vec4 ship_origin;      // xyz = ship world centre of mass, w = intensity_scale
 	vec4 interaction_win;  // xy = window centre xz, z = half size (m), w = 1/size (0 = disabled)
 	vec4 hull_bounds;      // local xz min, reciprocal size
 };
@@ -82,9 +83,10 @@ layout(std430, set = 0, binding = 4) coherent restrict buffer MpmGridVelBuffer {
 
 // Cached ocean column surface per (ix, iz):
 //   [2*c]   = (fft_height_y, orbital_vx, orbital_vy, orbital_vz)
-//   [2*c+1] = (drawn_interaction_height, rest_x, rest_z, 0) sampled at the exact inverted rest XZ.
+//   [2*c+1] = (drawn_interaction_height, rest_x, rest_z, impact speed from pass 7)
 layout(std430, set = 0, binding = 5) coherent restrict buffer MpmOceanColumnBuffer {
-	vec4 ocean_cols[];
+	vec4 ocean_cols[2 * NX * NZ];
+	vec4 waterline_jet[NX * NZ]; // relative target velocity and incident normal speed (m/s)
 };
 
 // Compact anisotropic render elements consumed by fluid_splat.glsl.
@@ -106,6 +108,8 @@ layout(std430, set = 0, binding = 9) restrict buffer FineSprayBuffer {
 	FineSpray traces[];
 };
 layout(rgba32f, set = 0, binding = 10) uniform restrict writeonly image2D spray_output;
+// Store offsets to preserve half-float precision far from the origin.
+layout(rgba16f, set = 0, binding = 11) uniform restrict writeonly image2D contact_map;
 const uint BURST_SIZE = 16u;
 
 // Ocean wave displacement & velocity sampling + interactive wave height map (set 1).
@@ -116,7 +120,7 @@ const uint BURST_SIZE = 16u;
 
 layout(set = 1, binding = 3) uniform sampler2D interaction_map;
 layout(std430, set = 1, binding = 4) restrict buffer FeedbackBuffer {
-	int feedback[]; // Same foam/impulse pairs as deck_swe.glsl. Spray writes only foam.
+	int feedback[]; // Deck foam/impulse pairs, then front density and interleaved air-weighted horizontal velocity.
 };
 
 layout(push_constant) restrict readonly uniform PushConstants {
@@ -139,6 +143,10 @@ layout(push_constant) restrict readonly uniform PushConstants {
 	uint frame_index;
 	float tick_dt;
 	uint spray_capacity;
+	float foam_offset_x;
+	float foam_offset_z;
+	uint foam_sources;
+	float foam_strength;
 };
 
 #include "res://addons/gre_ocean_system/shaders/compute/ocean_sampling.glslinc"
@@ -179,7 +187,7 @@ float sample_hull_sdf_world(vec3 world_pos) {
 }
 
 // Samples the 3D hull SDF value and outward unit world-space normal via central differences.
-float sample_hull_sdf_and_normal(vec3 world_pos, out vec3 world_normal) {
+float sample_hull_sdf_and_normal(vec3 world_pos, float normal_range, out vec3 world_normal) {
 	world_normal = vec3(0.0, 1.0, 0.0);
 	if (sdf_min_valid.w < 0.5) {
 		return 100.0;
@@ -192,14 +200,14 @@ float sample_hull_sdf_and_normal(vec3 world_pos, out vec3 world_normal) {
 		vec3 clamped_p = sdf_min_valid.xyz + clamped_uvw * sdf_span.xyz;
 		vec3 diff = local_p - clamped_p;
 		float dist = length(diff);
-		if (dist > 1e-4) {
+		if (dist > 1e-4 && dist < normal_range) {
 			world_normal = normalize((local_to_world * vec4(diff / dist, 0.0)).xyz);
 		}
 		float d_edge = max(textureLod(hull_sdf_3d, clamped_uvw, 0.0).r, 0.0);
 		return d_edge + dist;
 	}
 	float d = textureLod(hull_sdf_3d, uvw, 0.0).r;
-	if (d >= 1.55) return d; // No collision or windward impact outside this band.
+	if (d >= normal_range) return d;
 	vec3 eps = vec3(1.0 / 40.0, 1.0 / 28.0, 1.0 / 80.0);
 	float gx = (textureLod(hull_sdf_3d, uvw + vec3(eps.x, 0.0, 0.0), 0.0).r - textureLod(hull_sdf_3d, uvw - vec3(eps.x, 0.0, 0.0), 0.0).r) / (2.0 * eps.x * sdf_span.x);
 	float gy = (textureLod(hull_sdf_3d, uvw + vec3(0.0, eps.y, 0.0), 0.0).r - textureLod(hull_sdf_3d, uvw - vec3(0.0, eps.y, 0.0), 0.0).r) / (2.0 * eps.y * sdf_span.y);
@@ -229,6 +237,181 @@ vec3 ship_velocity_at(vec3 world_pos) {
 	return lin_vel_layer.xyz + cross(ang_vel_pad.xyz, r);
 }
 
+// Convolve the exterior displaced volume, including the air inside an open hull.
+// The high-resolution keel heights preserve fine stems and flared sides even
+// when the collision voxels span both faces of a thin plank. The horizontal
+// derivative is the first moment of a Gaussian. Integrate the vertical one
+// analytically across the lower skin, excluding the deck and upper rim.
+vec3 wetted_gradient(vec3 p) {
+	vec3 local = (world_to_local * vec4(p, 1.0)).xyz;
+	vec2 uv = (local.xz - hull_bounds.xy) * hull_bounds.zw;
+	vec3 gradient = vec3(0.0);
+	// Fade the entire stencil above the rim. Differentiating the rim
+	// itself would launch inward jets from flooded deck obstacles.
+	float rim = textureLod(hull_topography, vec3(uv, lin_vel_layer.w), 0.0).a;
+	float freeboard = smoothstep(-1.8, 0.0, (rim - local.y) * inv_dx);
+	if (freeboard == 0.0) return vec3(0.0);
+	for (int z = -2; z <= 2; ++z) {
+		for (int x = -2; x <= 2; ++x) {
+			vec2 offset = vec2(x, z);
+			vec2 tap = uv + offset * dx * hull_bounds.zw;
+			vec4 topo = textureLod(hull_topography, vec3(tap, lin_vel_layer.w), 0.0);
+			float inside = smoothstep(0.38, 0.62, topo.g);
+			float weight = exp(-0.5 * dot(offset, offset)) * inside;
+			float t = clamp(0.5 + (local.y - topo.b) * inv_dx / 3.0, 0.0, 1.0);
+			gradient.xz -= offset * (weight * t * t * (3.0 - 2.0 * t));
+			gradient.y -= weight * 2.0 * t * (1.0 - t);
+		}
+	}
+	return mat3(local_to_world) * gradient * freeboard;
+}
+
+// Feedback is written in the interaction window's undisplaced coordinates.
+// All taps must fit in its interior, even if the camera moves next tick.
+int feedback_index(ivec2 cell, int size) {
+	cell &= size - 1;
+	return cell.y * size + cell.x;
+}
+
+// Air is integrated once per impact or over a waterline flux. The moving lip contributes
+// optical density in a separate plane, so it cannot saturate the trail.
+void deposit_foam(vec2 rest_xz, float amount, bool moving, bool waterline, vec2 slip) {
+	if (!waterline && (foam_sources & 8u) == 0u) return;
+	if (interaction_win.w <= 0.0 || amount <= 0.0) return;
+	vec2 offset = abs(rest_xz - interaction_win.xy);
+	if (max(offset.x, offset.y) >= 0.8 * interaction_win.z) return;
+	int size = textureSize(interaction_map, 0).x;
+	float inv_cell = float(size) * interaction_win.w;
+	vec2 cell = (rest_xz - vec2(foam_offset_x, foam_offset_z)) * inv_cell - 0.5;
+	float ratio = dx * inv_cell;
+	float density = min(moving ? 2.0 : 0.12, ratio * ratio * amount * ship_origin.w * foam_strength);
+	ivec2 base = ivec2(floor(cell));
+	vec2 f = fract(cell);
+	for (int y = 0; y < 2; ++y) {
+		for (int x = 0; x < 2; ++x) {
+			float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
+			int value = int(round(1024.0 * density * w));
+			if (value == 0) continue;
+			int idx = feedback_index(base + ivec2(x, y), size);
+			atomicAdd(feedback[moving ? 2 * size * size + idx : 2 * idx], value);
+			// The skimming proxy redraws the front every tick. Only real
+			// deposits carry momentum. Match the quantized bilinear weights.
+			if (!moving) {
+				int base_v = 3 * size * size + 2 * idx;
+				ivec2 impulse = ivec2(round(clamp(slip, -4.0, 4.0) * float(value * 4)));
+				atomicAdd(feedback[base_v], impulse.x);
+				atomicAdd(feedback[base_v + 1], impulse.y);
+			}
+		}
+	}
+}
+
+// One downward kick and a compensating ring, with exactly zero summed
+// velocity per landing in fixed point. The ocean FFT propagates the ripple.
+// Impulses use the wave lattice, which does not drift with the foam.
+void impact_ripple(vec2 rest_xz, float strength) {
+	if (interaction_win.w <= 0.0 || strength <= 0.0) return;
+	vec2 offset = abs(rest_xz - interaction_win.xy);
+	if (max(offset.x, offset.y) >= 0.8 * interaction_win.z) return;
+	int size = textureSize(interaction_map, 0).x;
+	float inv_cell = float(size) * interaction_win.w;
+	ivec2 c = ivec2(floor(rest_xz * inv_cell));
+	float ratio = dx * inv_cell;
+	int q = int(round(1024.0 * min(0.065, 0.048 * ratio * ratio * strength * ship_origin.w)));
+	if (q == 0) return;
+	atomicAdd(feedback[2 * feedback_index(c, size) + 1], -4 * q);
+	for (int i = -1; i <= 1; i += 2) {
+		atomicAdd(feedback[2 * feedback_index(c + ivec2(i, 0), size) + 1], q);
+		atomicAdd(feedback[2 * feedback_index(c + ivec2(0, i), size) + 1], q);
+	}
+}
+
+// Recover the part of the impact that a shallow particle band cannot
+// redirect from below. Work in the incident wave's tangent plane. Using
+// the FFT alone here prevents our own bow crest driving another impact.
+vec4 waterline_response(int col, vec3 grid_origin) {
+	ivec2 c = ivec2(col % NX, col / NX);
+	if (c.x < 2 || c.x >= NX - 2 || c.y < 2 || c.y >= NZ - 2) return vec4(0.0);
+	int k = 2 * col;
+	vec4 sea = ocean_cols[k];
+	vec3 p = grid_origin + vec3(c.x, 0.0, c.y) * dx;
+	p.y = sea.x;
+	float distance_to_hull = sample_hull_sdf_world(p);
+	if (abs(distance_to_hull) > 2.6 * dx) return vec4(0.0);
+
+	vec3 face;
+	if (lin_vel_layer.w >= 0.0) {
+		face = wetted_gradient(p);
+	} else {
+		sample_hull_sdf_and_normal(p, 2.7 * dx, face);
+	}
+	float gradient_length = length(face);
+	if (gradient_length < 0.06) return vec4(0.0);
+	face /= gradient_length;
+	vec3 incoming = ship_velocity_at(p) - sea.yzw;
+	float impact = dot(incoming, face);
+	if (abs(impact) <= 0.18) return vec4(0.0);
+
+	vec3 up = normalize(vec3(ocean_cols[k - 4].x - ocean_cols[k + 4].x, 4.0 * dx,
+		ocean_cols[k - 4 * NX].x - ocean_cols[k + 4 * NX].x));
+	float flare = -dot(face, up);
+	vec3 outward = face + flare * up;
+	float side = length(outward);
+	if (side < 0.15) return vec4(0.0);
+	outward /= side;
+	vec3 tangent = cross(up, outward);
+	float sweep = dot(incoming, tangent);
+	float slam = max(-dot(incoming, up), 0.0);
+	// A near-surface entrainment proxy. Sample velocity fluctuations relative
+	// to a four-neighbour mean (uniform translation cancels), and distinguish
+	// impinging jets from the shear layer separating off the afterbody.
+	float contact = 1.0 - smoothstep(0.2, 1.55, abs(distance_to_hull) * inv_dx);
+	if (contact > 0.0 && (foam_sources & (impact > 0.0 ? 1u : 2u)) != 0u) {
+		vec4 avg = 0.25 * (ocean_cols[k - 4] + ocean_cols[k + 4]
+			+ ocean_cols[k - 4 * NX] + ocean_cols[k + 4 * NX]);
+		vec3 fluctuation = sea.yzw - avg.yzw;
+		// Convert the local height residual to a velocity scale.
+		float rough = length(fluctuation) + abs(sea.x - avg.x) * sqrt(max(0.0, gravity_y) * inv_dx);
+		float shear = abs(sweep);
+		float oblique = smoothstep(0.4, 3.0, shear);
+		float energy = impact * impact + 0.22 * shear * shear + 6.0 * rough * rough;
+		float activation = smoothstep(2.25, 22.0, energy) * smoothstep(0.22, 1.3, abs(impact));
+		// A flat transom with little transverse slip entrains much less
+		// than its two corners. No fictitious propeller down the centre.
+		float flux = impact > 0.0 ? 0.65 + 2.55 * oblique + 0.60 * slam : 0.18 + 3.25 * oblique;
+		// A rising shoulder vents the flow. Downward relative entry
+		// traps more air even at the same horizontal speed.
+		float plunge = 1.0 - 0.56 * tanh(dot(incoming, up) / 1.15);
+		float wet = smoothstep(0.06, 0.68, gradient_length) * smoothstep(0.15, 0.64, side);
+		float air = contact * wet * activation * min(plunge * flux, 7.0) * (1.0 + min(rough, 0.65));
+		// Split around the hull and entrain a slower stream of water
+		// along it. The difference in along-track speeds creates shear.
+		vec2 course = incoming.xz / max(length(incoming.xz), 0.25);
+		vec2 lateral = outward.xz - course * dot(course, outward.xz);
+		float push = min(2.6, (0.31 * abs(impact) + 0.14 * shear + 0.40 * slam) * plunge);
+		// A separating afterbody also draws water into the void. For a
+		// glancing exit the jet still fans out, then turns in at the stern.
+		float release = smoothstep(0.1, 0.75, -impact / max(length(incoming), 0.01));
+		vec2 slip = lateral * push * (1.0 - 1.42 * release) + incoming.xz * (impact > 0.0 ? 0.06 : 0.25);
+		deposit_foam(ocean_cols[k + 1].yz, tick_dt * air * (0.14 * inv_dx), false, true, slip);
+	}
+	if (impact <= 0.18) return vec4(0.0);
+	// A fine entry splits the flow into two aft-running sheets. A steep
+	// bluff face piles water up. Flare and bottom entry throw it sideways.
+	float entry = impact / max(length(incoming), 0.01);
+	float spread = clamp(flare, 0.0, 1.0);
+	float speed = min(impact, 7.5);
+	float lift = mix(1.02, 1.05, entry) - 0.33 * spread;
+	float fan = 1.0 + 0.56 * spread;
+	vec3 jet = speed * (fan * outward + lift * up);
+	jet += min(slam, speed) * spread * (0.48 * outward + 0.44 * up);
+	jet -= tangent * clamp(0.24 * sweep, -0.52 * speed, 0.52 * speed);
+	jet *= min(1.0, 11.0 / max(length(jet), 0.01));
+	float weight = smoothstep(0.06, 0.68, gradient_length) * smoothstep(0.15, 0.64, side)
+		* smoothstep(0.18, 0.95, impact);
+	return vec4(jet, speed) * weight;
+}
+
 // Samples GREOceanInteraction's rendered height offset (matching water.gdshaderinc) so 3D
 // SSFR avoids re-drawing smooth Kelvin wake crests that the main ocean mesh already renders.
 float sample_interaction_height(vec2 world_xz) {
@@ -241,21 +424,6 @@ float sample_interaction_height(vec2 world_xz) {
 		return 0.0;
 	}
 	return textureLod(interaction_map, world_xz * interaction_win.w, 0.0).r * fade;
-}
-
-// A returning spray parcel leaves a small patch of foam, once, in the
-// displaced surface's rest coordinates. The interaction pass consumes it.
-void deposit_spray(vec2 rest_xz, float entry_speed) {
-	if (interaction_win.w <= 0.0 || entry_speed < 0.3) return;
-	vec2 offset = abs(rest_xz - interaction_win.xy);
-	if (max(offset.x, offset.y) >= 0.8 * interaction_win.z) return;
-	int size = textureSize(interaction_map, 0).x;
-	float inv_cell = float(size) * interaction_win.w;
-	ivec2 cell = ivec2(floor(rest_xz * inv_cell)) & (size - 1);
-	int idx = 2 * (cell.y * size + cell.x);
-	float area = dx * inv_cell;
-	float coverage = min(0.12, 0.028 * area * area * entry_speed * ship_origin.w);
-	atomicAdd(feedback[idx], int(round(1024.0 * coverage)));
 }
 
 // Quadratic B-spline weights for relative coordinate fx in [0.5, 1.5].
@@ -401,6 +569,7 @@ void main() {
 			vec3 ovel;
 			ocean_sample_displacement_and_velocity(src_xz, disp, ovel);
 			float inter_h = sample_interaction_height(src_xz);
+			imageStore(contact_map, ivec2(ix, iz), vec4(src_xz - world_xz, disp.y, inter_h));
 			ocean_cols[gid * 2u] = vec4(water_level + disp.y, ovel.x + drift_x, ovel.y, ovel.z + drift_z);
 			ocean_cols[gid * 2u + 1u] = vec4(inter_h, src_xz, 0.0);
 		}
@@ -408,6 +577,16 @@ void main() {
 	}
 
 	// -------------------------------------------------------------------------
+	if (pass_mode == 7u) {
+		if (gid >= uint(NX * NZ)) return;
+		vec4 response = waterline_response(int(gid), grid_origin);
+		waterline_jet[gid] = response;
+		// G2P already interpolates the odd column records. Pass 7 only
+		// reads neighboring heights from even records and its own rest XZ.
+		ocean_cols[gid * 2u + 1u].w = response.w;
+		return;
+	}
+
 	// PASS 1: P2G Mass (quadratic B-spline mass scatter for exact Eulerian density)
 	// -------------------------------------------------------------------------
 	if (pass_mode == 1u) {
@@ -415,7 +594,7 @@ void main() {
 			return;
 		}
 		vec4 ps = particles[gid].pos_state;
-		if (ps.w < 0.0 || particles[gid].c0.w > 0.0) {
+		if (ps.w < 0.0 || particles[gid].c0.w > 0.0 || particles[gid].c2.w < 0.0) {
 			return;
 		}
 		vec3 gp = (ps.xyz - grid_origin) * inv_dx;
@@ -453,7 +632,7 @@ void main() {
 			return;
 		}
 		vec4 ps = particles[gid].pos_state;
-		if (ps.w < 0.0 || particles[gid].c0.w > 0.0) {
+		if (ps.w < 0.0 || particles[gid].c0.w > 0.0 || particles[gid].c2.w < 0.0) {
 			return;
 		}
 		vec3 gp = (ps.xyz - grid_origin) * inv_dx;
@@ -598,21 +777,22 @@ void main() {
 			// overturning bow wave sheets and deck overtopping flows.
 			if (d_hull_pre < 2.0 * dx) {
 				vec3 hull_n;
-				float phi = sample_hull_sdf_and_normal(node_pos, hull_n);
+				float phi = sample_hull_sdf_and_normal(node_pos, 2.0 * dx, hull_n);
 				vec3 v_ship = ship_velocity_at(node_pos);
-				// A narrow band lacks the deeper water that redirects a bow impact
-				// back upwards. Recover part of its stagnation head at the waterline,
-				// directed out of the hull. A target speed bounds repeated impulses.
-				float impact = max(dot(v_ship - ocean_v, hull_n), 0.0);
-				float side = length(hull_n.xz);
+				// Drive only the velocity deficit along the outgoing sheet.
+				// Preserve the tangential flow and do not push through the inner wall.
+				vec4 response = waterline_jet[iz * NX + ix];
 				float surface = 1.0 - smoothstep(0.5 * dx, 2.2 * dx, abs(below_surf));
 				float push = (1.0 - smoothstep(0.45 * dx, 2.0 * dx, phi)) * surface;
-				if (impact > 0.3 && side > 0.3 && push > 0.0) {
-					vec2 outward = hull_n.xz / side;
-					float speed = min(impact, 7.5) * smoothstep(0.3, 0.75, side);
-					vec3 jet = vec3(outward.x, 0.68, outward.y);
-					float deficit = max(speed - dot(vel - ocean_v, jet) / dot(jet, jet), 0.0);
-					vel += jet * deficit * push * min(1.0, dt * 125.0);
+				if (push > 0.0 && response.w > 0.0) {
+					push *= smoothstep(-0.1, 0.25, dot(response.xyz, hull_n) / response.w);
+					vec3 jet = response.xyz;
+					// Raise the root before the lip fans outward above the waterline.
+					float root = smoothstep(-1.3, 0.35, below_surf * inv_dx);
+					jet.y += 0.12 * response.w * root;
+					jet.xz *= 1.0 - 0.06 * root;
+					float deficit = 1.0 - dot(vel - ocean_v, jet) / max(dot(jet, jet), 1e-4);
+					vel += jet * max(deficit, 0.0) * push * min(1.0, dt * 125.0);
 				}
 				vec3 v_rel = vel - v_ship;
 				float vn = dot(v_rel, hull_n);
@@ -728,6 +908,8 @@ void main() {
 			render_elems[gid].pos_radius = vec4(0.0);
 			return;
 		}
+		float crest = particles[gid].c2.w;
+		bool skimming = crest < 0.0;
 		vec3 pos = ps.xyz;
 		vec3 gp = (pos - grid_origin) * inv_dx;
 		ivec3 base = ivec3(floor(gp - 0.5));
@@ -750,7 +932,9 @@ void main() {
 		vec3 mass_grad = vec3(0.0);
 
 		float flight = particles[gid].c0.w;
-		if (flight > 0.0) {
+		if (skimming) {
+			new_v = particles[gid].vel_info.xyz;
+		} else if (flight > 0.0) {
 			// Detached droplets carry no grid stress. Smaller drops follow the wind faster.
 			new_v = particles[gid].vel_info.xyz;
 			new_v.y -= gravity_y * dt;
@@ -790,7 +974,8 @@ void main() {
 
 		// Particle-level 3D hull SDF anti-penetration guard.
 		vec3 hull_n;
-		float phi = sample_hull_sdf_and_normal(pos, hull_n);
+		float phi = 100.0;
+		if (!skimming) phi = sample_hull_sdf_and_normal(pos, 0.02, hull_n);
 		if (phi < 0.02) {
 			vec3 v_ship = ship_velocity_at(pos);
 			pos += hull_n * (0.025 - phi);
@@ -821,9 +1006,9 @@ void main() {
 		);
 		float ocean_y = ocol.x;
 		vec3 ocean_v = ocol.yzw;
-		vec3 interaction = mix(
-			mix(ocean_cols[i00 + 1u].xyz, ocean_cols[i10 + 1u].xyz, cf.x),
-			mix(ocean_cols[i01 + 1u].xyz, ocean_cols[i11 + 1u].xyz, cf.x),
+		vec4 interaction = mix(
+			mix(ocean_cols[i00 + 1u], ocean_cols[i10 + 1u], cf.x),
+			mix(ocean_cols[i01 + 1u], ocean_cols[i11 + 1u], cf.x),
 			cf.y
 		);
 		float inter_h = interaction.x;
@@ -833,37 +1018,87 @@ void main() {
 			|| gp_new.y < 1.5 || gp_new.y > float(NY) - 2.5
 			|| gp_new.z < 1.5 || gp_new.z > float(NZ) - 2.5
 		);
-		// Recycle particles that sink below the narrow-band floor outside the hull.
-		bool too_deep = (pos.y < ocean_y - 4.6 * dx) && (phi > 0.35);
-		bool reentry = flight > 0.0 && pos.y <= ocean_y + inter_h;
-		if (reentry && !out_box && phi > 0.04 && !over_deck(pos, true)) {
-			deposit_spray(interaction.yz, ocean_v.y - new_v.y);
-		}
-		bool landed = reentry || (flight > 0.0 && (phi < 0.04 || flight > 1.8));
-		if (out_box || too_deep || landed || (phi < dx && over_deck(pos, false))) {
-			particles[gid].pos_state = vec4(0.0, 0.0, 0.0, -1.0);
-			push_free_particle(gid);
-			if (is_last) {
-				render_elems[gid].pos_radius = vec4(0.0);
+		// The narrow band evolves relative to the incident FFT surface.
+		// Attach its root to the drawn bow wave, tapering the displacement
+		// smoothly to zero in free flight. This mapping is monotone in height.
+		float height_excess = pos.y - ocean_y;
+		float blend_depth = 2.4 * dx + 1.5 * abs(inter_h);
+		float lift = inter_h * (1.0 - smoothstep(0.0, blend_depth, abs(height_excess)));
+		vec3 drawn_pos = pos + vec3(0.0, lift, 0.0);
+
+		// After impact the same slot tracks a patch of white water. It has no
+		// grid mass and cannot feed the jet or deliver a second impulse.
+		if (skimming) {
+			float age = -crest;
+			pos.y = ocean_y;
+			float strength = particles[gid].vel_info.w;
+			if (!out_box && age < 0.95 && interaction_win.w > 0.0
+					&& sample_hull_sdf_world(pos) > 0.0 && !over_deck(pos, true)) {
+				new_v.xz = mix(ocean_v.xz, new_v.xz, exp(-2.65 * dt));
+				if (is_last) {
+					float trail = exp(-2.7 * age) * (1.0 - smoothstep(0.55, 0.95, age));
+					deposit_foam(interaction.yz, strength * trail, true, false, vec2(0.0));
+				}
+				particles[gid].pos_state = vec4(pos, ps.w + dt);
+				particles[gid].vel_info.xyz = new_v;
+				particles[gid].c2.w = -(age + dt);
+			} else {
+				particles[gid].pos_state.w = -1.0;
+				push_free_particle(gid);
 			}
+			render_elems[gid].pos_radius = vec4(0.0);
 			return;
 		}
 
-		// Track true 3D ship-impact disturbance:
-		// Near the hull (phi < 1.8 m), compare directly against ocean_y so the full bow wave
-		// sheet and slamming run-up render without being subtracted by GREOceanInteraction's
-		// own bow crest. Farther out (phi > 1.8..3.8 m), include inter_h so smooth diverging
-		// Kelvin wake crests stay owned by the main ocean mesh.
-		float far_wake_t = smoothstep(1.8, 3.8, phi);
-		float drawn_ocean_y = ocean_y + max(inter_h, 0.0) * far_wake_t;
-		float height_excess = pos.y - drawn_ocean_y;
-		float vel_excess = length(new_v - ocean_v);
-		vec3 v_ship_here = ship_velocity_at(pos);
-		// Use hull motion relative to ambient ocean_v (not post-projection tangential new_v)
-		// so the entire windward bow, forward shoulders and downward-slamming flare receive
-		// full excitation while the leeward stern transom stays quiet.
-		float windward_vn = max(dot(v_ship_here - ocean_v, hull_n), 0.0);
-		float impact_weight = smoothstep(0.15, 1.6, windward_vn) + smoothstep(0.12, 0.42, height_excess) * 0.85;
+		// Differentiate the same bilinear height interpolant, including the
+		// horizontal component of a splash striking a sloping wave face.
+		vec2 slope = vec2(
+			mix(ocean_cols[i10].x - ocean_cols[i00].x, ocean_cols[i11].x - ocean_cols[i01].x, cf.y),
+			mix(ocean_cols[i01].x - ocean_cols[i00].x, ocean_cols[i11].x - ocean_cols[i10].x, cf.x)) * inv_dx;
+		vec3 up = normalize(vec3(-slope.x, 1.0, -slope.y));
+		vec3 relative = new_v - ocean_v;
+		float rise = dot(relative, up);
+		float vel_excess = length(relative);
+		bool too_deep = height_excess < -4.6 * dx && phi > 0.35;
+		bool landing = (flight > 0.0 || crest > 0.0) && height_excess <= 0.0;
+		if (landing && !out_box && !too_deep && phi > 0.04 && !over_deck(pos, true)) {
+			float hit = smoothstep(0.35, 3.8, -rise);
+			float strength = hit * (flight > 0.0 ? 0.34 : crest);
+			if (strength > 0.015) {
+				// A falling lip ejects one low, outward burst. Drops and the
+				// secondary spray cannot spawn more spray when they land.
+				vec3 skim = relative - rise * up;
+				uint seed = hash_u32(gid ^ (frame_index * 4051u));
+				if (flight == 0.0 && rand01(seed) < 0.54 * strength) {
+					vec3 rebound = ocean_v + 0.62 * skim + up * min(2.4, -0.48 * rise);
+					shed_spray(drawn_pos, rebound, 0.64 * strength, seed);
+				}
+				impact_ripple(interaction.yz, strength);
+				deposit_foam(interaction.yz, 0.24 * strength * (0.55 + 0.45 * hit), false, false, skim.xz);
+				if (interaction_win.w > 0.0) {
+					vec2 along = skim.xz * min(0.85, 4.0 / max(length(skim.xz), 0.01));
+					particles[gid].pos_state = vec4(pos.x, ocean_y, pos.z, ps.w + dt);
+					particles[gid].vel_info = vec4(ocean_v.x + along.x, 0.0, ocean_v.z + along.y, strength);
+					particles[gid].c2.w = -dt;
+					render_elems[gid].pos_radius = vec4(0.0);
+					if (is_last) deposit_foam(interaction.yz, strength, true, false, vec2(0.0));
+					return;
+				}
+			}
+		}
+		if (landing) crest = 0.0;
+		bool landed = flight > 0.0 && (landing || phi < 0.04 || flight > 1.8);
+		if (out_box || too_deep || landed || (phi < dx && over_deck(pos, false))) {
+			particles[gid].pos_state.w = -1.0;
+			push_free_particle(gid);
+			if (is_last) render_elems[gid].pos_radius = vec4(0.0);
+			return;
+		}
+
+		// Use the same incident speed as the grid. Sliding fast along a
+		// plank (or a voxel seam) is not a new breaking event.
+		float incident = interaction.w;
+		float impact_weight = smoothstep(0.15, 1.6, incident) + smoothstep(0.12, 0.42, height_excess) * 0.85;
 		float prev_disturb = particles[gid].vel_info.w;
 		float hull_hit = (1.0 - smoothstep(0.25, 1.55, phi)) * clamp(impact_weight, 0.0, 1.0) * smoothstep(-0.22, 0.05, height_excess);
 		float breaking_crest = smoothstep(0.20, 0.52, height_excess) * smoothstep(0.9, 2.8, vel_excess);
@@ -878,31 +1113,49 @@ void main() {
 		float churn = smoothstep(0.8, 4.5, vel_excess) * max(hull_hit, breaking_crest);
 		float air = max(churn, particles[gid].c1.w * exp(-dt * 2.4));
 
-		// Peel a fraction of the fast, exposed sheet into ballistic drops. The
-		// launch follows the outgoing liquid, with lateral scatter at the crest.
-		if (is_last && flight == 0.0 && height_excess > 0.22 * dx && new_v.y > 0.35 && phi > 0.04) {
+		// Mark only rising, hull-excited sheets. Carry that history as they
+		// separate. Turn the run-up into forward motion, then into the
+		// descending lip without adding kinetic energy in the water frame.
+		if (flight == 0.0 && height_excess > 0.0 && (crest > 0.0 || phi < 2.6)) {
+			float launch = smoothstep(0.55, 2.7, rise) * smoothstep(0.24, 0.87, height_excess * inv_dx);
+			// A steep open-ocean wave alone must not start another breaker.
+			float near_impact = 1.0 - smoothstep(1.1, 2.6, phi);
+			crest = max(crest, launch * air * disturb * near_impact);
+			vec3 tangent = relative - up * rise;
+			float speed = length(tangent);
+			if (crest > 0.0 && speed > 0.15) {
+				float free_lip = smoothstep(0.68, 2.25, height_excess * inv_dx) * smoothstep(0.1, 1.0, phi * inv_dx);
+				// Scale the turn rate with the gravity time of a three-cell crest.
+				float turn_rate = 0.53 * sqrt(max(gravity_y, 0.0) * inv_dx / 3.0);
+				float angle = dt * turn_rate * crest * free_lip * smoothstep(-0.85, 0.0, rise / vel_excess);
+				vec3 turn = (tangent / speed) * rise - up * speed;
+				new_v = ocean_v + relative * cos(angle) + turn * sin(angle);
+			}
+		}
+		// Detached drops inherit the outgoing velocity plus crest scatter.
+		if (is_last && flight == 0.0 && height_excess > 0.22 * dx && rise > 0.35 && phi > 0.04) {
+			// A fast, flat fan stays connected longer than a rising crest.
+			float breakup = smoothstep(0.35, 3.0, rise);
 			float exposed = 1.0 - smoothstep(0.55, 2.35, local_mass);
 			uint seed = hash_u32(gid + frame_index * 7919u);
-			if (rand01(seed) < exposed * churn * min(1.0, 3.0 * dt * 12.0)) {
+			if (rand01(seed) < exposed * churn * mix(0.68, 1.0, breakup) * min(1.0, tick_dt * 12.0)) {
 				vec3 scatter = vec3(rand01(seed + 1u) - 0.5, rand01(seed + 2u), rand01(seed + 3u) - 0.5);
-				new_v += scatter * min(vel_excess * 0.55, 3.0);
+				new_v += scatter * min(vel_excess * mix(0.39, 0.55, breakup), 3.0);
 				flight = dt;
-				float energy = smoothstep(1.1, 5.5, vel_excess);
-				if (energy > 0.02) shed_spray(pos, new_v, energy, seed);
+				float energy = smoothstep(1.1, 5.5, vel_excess) * mix(0.78, 1.0, breakup);
+				if (energy > 0.02) shed_spray(drawn_pos, new_v, energy, seed);
 			}
 		}
 		particles[gid].pos_state = vec4(pos, ps.w + dt);
 		particles[gid].vel_info = vec4(new_v, disturb);
 		particles[gid].c0 = vec4(new_C[0], flight);
 		particles[gid].c1 = vec4(new_C[1], air);
-		particles[gid].c2 = vec4(new_C[2], 0.0);
+		particles[gid].c2 = vec4(new_C[2], crest);
 
 		// Output compact anisotropic render element on the final substep.
 		if (is_last) {
-			// Seamless ocean-to-3D transition:
-			// - Near the hull (phi < 1.8 m): render full bow wave sheets & run-up right off the sea.
-			// - Farther out (phi > 3.5 m): fade smoothly into airborne/breaking spray above the
-			//   drawn Kelvin wave surface so smooth wake crests merge back into the ocean.
+			// Fade the bulk sheet into the sea away from the hull while
+			// preserving the raised, overturning lip down to the waterline.
 			float edge_m = min(
 				min(gp_new.x - 1.5, float(NX) - 2.5 - gp_new.x),
 				min(gp_new.z - 1.5, float(NZ) - 2.5 - gp_new.z)
@@ -912,6 +1165,14 @@ void main() {
 			float min_elev = mix(0.18, -0.08, near_hull_t);
 			float max_elev = mix(0.45, 0.14, near_hull_t);
 			float elev_vis = smoothstep(min_elev, max_elev, height_excess);
+			// A descending sheet starts to churn the contact line before
+			// its centre crosses the surface. Bridge the last cell to re-entry.
+			if (flight == 0.0 && crest > 0.0 && rise < -0.25 && height_excess < dx && phi > 0.04) {
+				float approach = (1.0 - smoothstep(0.0, dx, height_excess)) * smoothstep(0.25, 2.4, -rise);
+				if (!over_deck(pos, true)) deposit_foam(interaction.yz, 0.62 * crest * approach, true, false, vec2(0.0));
+			}
+			float lip = flight > 0.0 ? 0.0 : crest * smoothstep(0.1, 0.88, height_excess * inv_dx);
+			elev_vis = max(elev_vis, lip * smoothstep(-0.24, 0.5, height_excess * inv_dx));
 			float far_energy = mix(
 				clamp(smoothstep(1.2, 3.2, vel_excess) + smoothstep(0.32, 0.72, height_excess), 0.0, 1.0),
 				1.0,
@@ -935,11 +1196,15 @@ void main() {
 			//   into crisp multi-scale ballistic spray droplets (never uniform balls!).
 			float sparse_t = 1.0 - smoothstep(0.28, 1.25, local_mass);
 			float weber_t = smoothstep(2.2, 6.2, vel_excess) * smoothstep(0.15, 0.65, height_excess);
-			float spray_t = flight > 0.0 ? 1.0 : max(sparse_t, weber_t * 0.72);
+			// Keep the turning lip cohesive until individual drops break free.
+			float spray_t = flight > 0.0 ? 1.0 : max(sparse_t, weber_t * 0.72) * (1.0 - 0.24 * lip);
 			uint h = hash_u32(gid * 2654435761u);
 			float size_var = mix(0.62, 1.32, rand01(h));
 
 			vec3 surf_n = length(mass_grad) > 1e-3 ? normalize(-mass_grad) : vec3(0.0, 1.0, 0.0);
+			float foot = 1.0 - smoothstep(0.0, 0.88, height_excess * inv_dx);
+			if (dot(surf_n, up) < 0.0) surf_n = -surf_n;
+			surf_n = normalize(mix(surf_n, up, foot * 0.72));
 			vec3 v_rel_ocean = new_v - ocean_v;
 			vec3 v_tan = v_rel_ocean - surf_n * dot(v_rel_ocean, surf_n);
 			vec3 t1;
@@ -964,9 +1229,9 @@ void main() {
 			vec3 major_dir = spray_t > 0.45 && v_spd > 0.4 ? normalize(v_rel_ocean) : t1;
 			vec3 minor_dir = spray_t > 0.45 ? normalize(cross(major_dir, abs(major_dir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0))) : t2;
 
-			render_elems[gid].pos_radius = vec4(pos, base_r);
+			render_elems[gid].pos_radius = vec4(drawn_pos, base_r);
 			render_elems[gid].axis1_thick = vec4(major_dir * (base_r * stretch1), vis * mix(1.0, 0.42, spray_t));
-			render_elems[gid].axis2_spray = vec4(minor_dir * (base_r * stretch2), max(spray_t, 0.48 * air));
+			render_elems[gid].axis2_spray = vec4(minor_dir * (base_r * stretch2), max(spray_t, max(0.46 * air, 0.49 * lip)));
 		}
 		return;
 	}

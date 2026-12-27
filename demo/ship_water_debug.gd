@@ -129,6 +129,19 @@ const DEBUG_MODES := [
 		"fluid": 6,
 		"legend": "Cyan = one layer. Gold = two layers in front of opaque geometry.",
 	},
+	{"name": "Foam Weight", "ocean": 11, "legend": "Final foam weight after opacity."},
+	{"name": "Wake Foam", "ocean": 18, "legend": "Combined interaction foam before detail."},
+	{"name": "Whitecaps (1km)", "ocean": 19, "legend": "1 km world-space far whitecap clipmap + horizon fallback."},
+	{"name": "Stage A Front", "ocean": 20, "legend": "Active breaking crests and bow rollers (Stage A)."},
+	{"name": "Stage B Residue", "ocean": 21, "legend": "Exposed residual foam after subtracting Stage A."},
+	{"name": "Wake Sources", "ocean": 22, "legend": "New near-window foam sources this tick at 12x."},
+	{"name": "Wet Flow", "ocean": 28, "legend": "Residual X/Z flow velocity in red/green. Brightness shows speed."},
+	{"name": "Wake Curl", "ocean": 29, "legend": "Opposing rotations in orange and blue. Full intensity at 1/s."},
+	{"name": "Stage A Mask", "ocean": 27, "legend": "Resolved Stage A thick breaking mask (drives micro-normal & SSS)."},
+	{"name": "Target Area", "ocean": 23, "legend": "Combined coverage including the intensity control."},
+	{"name": "Filtered Area", "ocean": 24, "legend": "Area after dual-phase detail filtering, before opacity."},
+	{"name": "Compression", "ocean": 26, "legend": "Combined macro wave compression (1 - J): red crests, green troughs."},
+	{"name": "Orbital Flow", "ocean": 25, "legend": "FFT velocity at rest coordinates. R/G show X/Z from -2 to 2 m/s. Blue shows speed."},
 ]
 
 @export var initial_wind_speed := 15.0
@@ -162,6 +175,7 @@ var _free_yaw := 0.0
 var _free_pitch := 0.0
 
 var _auto_cruise := true
+var _heading_target := 0.0
 var _target_speed := 5.5
 var _saved_time_scale := 1.0
 var _is_paused := false
@@ -188,6 +202,8 @@ var _camera_buttons : Array[Button] = []
 var _ship_buttons : Array[Button] = []
 var _time_buttons : Array[Button] = []
 var _debug_buttons : Array[Button] = []
+var _foam_checks : Array[CheckBox] = []
+var _probe_check : CheckBox
 
 
 func _ready() -> void:
@@ -259,7 +275,7 @@ func _physics_process(delta : float) -> void:
 	_ship.apply_central_force(forward_horiz * (accel * _ship.mass))
 
 	# Gentle heading-hold torque toward -Z so the ship keeps meeting waves straight on.
-	var desired_heading := Vector3(0.0, 0.0, -1.0)
+	var desired_heading := Vector3.FORWARD.rotated(Vector3.UP, _heading_target)
 	var yaw_error := forward_horiz.signed_angle_to(desired_heading, Vector3.UP)
 	var yaw_rate := _ship.angular_velocity.y
 	var yaw_accel := clampf(yaw_error * 2.0 - yaw_rate * 1.4, -1.8, 1.8)
@@ -359,6 +375,8 @@ func _spawn_ship(index : int) -> void:
 			_ship.set(&"player_controlled", false)
 		_ship.global_transform = Transform3D(Basis.IDENTITY, Vector3(0.0, 0.5, 0.0))
 		_buoyant = _find_buoyant_body(_ship)
+		if _buoyant != null:
+			_buoyant.debug_enabled = _probe_check.button_pressed
 		# Hide floating combat/health UI if present on dev boat template.
 		var hitboxes := _ship.get_node_or_null("Hitboxes")
 		if hitboxes != null and &"debug_ui_enabled" in hitboxes:
@@ -510,7 +528,9 @@ func _build_ui() -> void:
 
 	_panel = PanelContainer.new()
 	_panel.position = Vector2(10.0, 10.0)
-	_panel.custom_minimum_size = Vector2(305.0, 0.0)
+	_panel.anchor_bottom = 1.0
+	_panel.offset_bottom = -10.0
+	_panel.custom_minimum_size.x = 410.0
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0.06, 0.08, 0.11, 0.82)
 	style.border_color = Color(0.28, 0.36, 0.46, 0.7)
@@ -521,8 +541,12 @@ func _build_ui() -> void:
 	_ui_layer.add_child(_panel)
 
 	var root_box := VBoxContainer.new()
-	root_box.add_theme_constant_override("separation", 3)
-	_panel.add_child(root_box)
+	root_box.add_theme_constant_override("separation", 2)
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_panel.add_child(scroll)
+	root_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(root_box)
 
 	var title := Label.new()
 	title.text = "Ship-Water Debug (F1: UI | F2: Debug View | RMB: Orbit)"
@@ -683,7 +707,7 @@ func _build_ui() -> void:
 		fine_label.text = "%.2f" % v
 	)
 
-	# Underlying simulation Debug Render selector (2 columns x 6 rows)
+	# Underlying simulation debug render selector
 	var dbg_header := Label.new()
 	dbg_header.text = "Debug Render (F2 cycle)"
 	dbg_header.add_theme_font_size_override("font_size", 12)
@@ -691,7 +715,7 @@ func _build_ui() -> void:
 	root_box.add_child(dbg_header)
 
 	var dbg_grid := GridContainer.new()
-	dbg_grid.columns = 2
+	dbg_grid.columns = 4
 	dbg_grid.add_theme_constant_override("h_separation", 4)
 	dbg_grid.add_theme_constant_override("v_separation", 4)
 	root_box.add_child(dbg_grid)
@@ -711,7 +735,36 @@ func _build_ui() -> void:
 	_debug_legend_label.modulate = Color(0.84, 0.88, 0.94)
 	root_box.add_child(_debug_legend_label)
 
+	var sources := Label.new()
+	sources.text = "Foam sources · wake changes clear the trail"
+	sources.add_theme_font_size_override("font_size", 12)
+	root_box.add_child(sources)
+	var checks := GridContainer.new()
+	checks.columns = 3
+	root_box.add_child(checks)
+	for caption in ["Whitecaps", "Entry", "Separation", "Wake crests", "Deposits", "Wet transport"]:
+		var check := CheckBox.new()
+		check.text = caption
+		check.add_theme_font_size_override("font_size", 12)
+		check.button_pressed = true
+		check.toggled.connect(_apply_foam_sources)
+		checks.add_child(check)
+		_foam_checks.append(check)
+	_probe_check = CheckBox.new()
+	_probe_check.text = "Probes"
+	_probe_check.add_theme_font_size_override("font_size", 12)
+	_probe_check.toggled.connect(func(on : bool) -> void:
+		if is_instance_valid(_buoyant):
+			_buoyant.debug_enabled = on
+	)
+	checks.add_child(_probe_check)
+
 	_refresh_time_buttons()
+
+
+func _apply_foam_sources(_pressed : bool) -> void:
+	water.set_foam_debug_sources(_foam_checks[0].button_pressed, _foam_checks[1].button_pressed,
+		_foam_checks[2].button_pressed, _foam_checks[3].button_pressed, _foam_checks[4].button_pressed, true, _foam_checks[5].button_pressed)
 
 
 func _add_slider(parent : VBoxContainer, label_text : String, min_v : float, max_v : float, step_v : float, init_v : float, unit : String) -> Array:
@@ -755,8 +808,8 @@ func _apply_debug_mode(index : int) -> void:
 	_debug_mode_index = clampi(index, 0, DEBUG_MODES.size() - 1)
 	var mode : Dictionary = DEBUG_MODES[_debug_mode_index]
 	var ocean_view : int = mode["ocean"]
-	var deck_view : int = mode["deck"]
-	var fluid_view : int = mode["fluid"]
+	var deck_view : int = mode.get("deck", 0)
+	var fluid_view : int = mode.get("fluid", 0)
 	water.get_water_material().set_shader_parameter(&"water_debug_view", ocean_view)
 	water.set_interaction_debug_view(deck_view, fluid_view)
 	if _debug_legend_label != null:

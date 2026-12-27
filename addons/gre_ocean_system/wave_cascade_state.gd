@@ -35,13 +35,6 @@ var time := 0.0
 ## by tile length, so each wavelength comes from one cascade only
 ## (GREOceanSystem._update_spectrum_bands()).
 var wavenumber_band := Vector2(0.0, UNBOUNDED_WAVENUMBER)
-## Foam added and decayed by the latest update, for fft_unpack.glsl (set by advance()).
-var foam_grow_rate := 0.0
-var foam_decay_rate := 0.0
-## Whole texels (x along world x, y along world z) the foam drifts by in the latest
-## update, and the drift (m) not yet moved (set by advance_foam_drift()).
-var foam_shift := Vector2i.ZERO
-var _foam_drift := Vector2.ZERO
 ## The spectrum slot shown, and the one a new spectrum is generated into and
 ## crossfaded from.
 var active_slot := 0
@@ -75,13 +68,11 @@ func regenerate() -> void:
 	_needs_reset = true
 
 
-## Advances time, wave direction, foam rates and the spectrum crossfade by one
+## Advances time, wave direction and the spectrum crossfade by one
 ## FFT update of delta seconds, toward spectrum under the wind (speed m/s, world
 ## direction in degrees) the ocean resolved.
 func advance(delta : float, cascade : GREWaveCascade, spectrum : GREWaveSpectrum, wind_speed : float, wind_direction : float) -> void:
 	time += delta
-	foam_grow_rate = delta * cascade.foam_generation
-	foam_decay_rate = delta / cascade.foam_lifetime
 	if cascade.tile_length != _tile_length:
 		_tile_length = cascade.tile_length
 		_needs_reset = true
@@ -118,14 +109,6 @@ func advance(delta : float, cascade : GREWaveCascade, spectrum : GREWaveSpectrum
 		is_blending = true
 		blend_progress = 0.0
 
-
-## Moves the foam by the water's mean drift, velocity (m/s, world x and z), over
-## delta seconds, in whole texels of texel_size meters (foam_shift); the rest carries over.
-func advance_foam_drift(delta : float, velocity : Vector2, texel_size : float) -> void:
-	_foam_drift += velocity * delta
-	var texels := (_foam_drift / texel_size).floor()
-	_foam_drift -= texels * texel_size
-	foam_shift = Vector2i(texels)
 
 ## Slots the generator must propagate this update: the active one, plus the
 ## pending one while a crossfade is running.

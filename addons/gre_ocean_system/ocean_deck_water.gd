@@ -449,6 +449,7 @@ func step(
 	var inter_origin := interaction.get_origin() if interaction != null else Vector2i.ZERO
 	var inter_size := interaction.map_size if interaction != null and interaction._has_origin else 0
 	var inter_cell := interaction.cell_size if interaction != null else 0.0
+	var offset := interaction.deposit_offset(delta, Vector2(drift.x, drift.z)) if interaction != null else Vector2.ZERO
 	var drain_rate := (1.0 / maxf(drain_lifetime, 0.25)) if drain_lifetime > 0.0 else 0.0
 
 	var dt_sub := safe_dt / float(SUBSTEPS)
@@ -484,7 +485,7 @@ func step(
 			inter_size,
 			inter_cell,
 			dispatch_layers,
-			drain_rate,
+			drain_rate, offset.x, offset.y, interaction.foam_sources if interaction != null else 0,
 		])
 		rd.compute_list_bind_uniform_set(cl, sets[_read_parity], 0)
 		rd.compute_list_bind_uniform_set(cl, set1, 1)

@@ -94,9 +94,8 @@ func init_gpu(size : int, num_cascades : int) -> void:
 		var displacement_map := context.create_texture(dims, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, output_usage, spectrum_layer_capacity, [], mip_count)
 		var normal_map := context.create_texture(dims, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, output_usage, spectrum_layer_capacity, [], mip_count)
 		var variance_map := context.create_texture(dims, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT, output_usage, spectrum_layer_capacity, [], mip_count)
-		# Start from zero: a cascade's first update reads the other output's foam,
-		# and until its second update the other output (sampled, with weight 0, by
-		# the surface queries) was never written.
+		# Before a cascade's second update the other output is still
+		# sampled (with weight zero) by surface queries.
 		# Uninitialized memory can hold NaN, which nothing recovers from.
 		context.device.texture_clear(displacement_map.rid, Color(0, 0, 0, 0), 0, mip_count, 0, spectrum_layer_capacity)
 		context.device.texture_clear(normal_map.rid, Color(0, 0, 0, 0), 0, mip_count, 0, spectrum_layer_capacity)
@@ -119,7 +118,6 @@ func init_gpu(size : int, num_cascades : int) -> void:
 	fft_buffer_set = context.create_descriptor_set([descriptors[&'fft_buffer']], spectrum_modulate_shader, 1)
 	for i in range(output_descriptors.size()):
 		var output := output_descriptors[i]
-		var previous_output := output_descriptors[(i + 1) % output_descriptors.size()]
 		var output_unpack_sets : Array[RID] = []
 		var output_mip_sets : Array[Array] = []
 		var output_variance_mip_sets : Array[Array] = []
@@ -127,8 +125,7 @@ func init_gpu(size : int, num_cascades : int) -> void:
 			var displacement_views : Array = output[&'displacement_views'][layer]
 			var normal_views : Array = output[&'normal_views'][layer]
 			var variance_views : Array = output[&'variance_views'][layer]
-			var previous_normal_views : Array = previous_output[&'normal_views'][layer]
-			output_unpack_sets.push_back(context.create_descriptor_set([displacement_views[0], normal_views[0], previous_normal_views[0], variance_views[0]], fft_unpack_shader, 0))
+			output_unpack_sets.push_back(context.create_descriptor_set([displacement_views[0], normal_views[0], variance_views[0]], fft_unpack_shader, 0))
 			var layer_mip_sets : Array[RID] = []
 			var layer_variance_mip_sets : Array[RID] = []
 			for step in mip_steps:
@@ -205,7 +202,8 @@ func _update_spectrum_slot(compute_list : int, cascade_index : int, slot : int, 
 	# Every pass reads what the previous one wrote. Dispatches inside one compute
 	# list are not ordered, so each dependency needs a barrier.
 	## --- WAVE SPECTRA UPDATE ---
-	if state.is_slot_dirty(slot):
+	var reset := state.is_slot_dirty(slot)
+	if reset:
 		var alpha := JONSWAP_alpha(inputs.wind_speed, inputs.fetch_length*1e3)
 		var omega := JONSWAP_peak_angular_frequency(inputs.wind_speed, inputs.fetch_length*1e3)
 		var swell_omega := TAU / inputs.swell_period
@@ -230,7 +228,9 @@ func _update_spectrum_slot(compute_list : int, cascade_index : int, slot : int, 
 	context.compute_list_add_barrier(compute_list)
 
 	## --- DISPLACEMENT/NORMAL MAP UPDATE ---
-	pipelines[&'fft_unpack'].call(context, compute_list, GRERenderingContext.create_push_constant([slot, cascade.whitecap, state.foam_grow_rate, state.foam_decay_rate, displacement_scale, state.foam_shift.x, state.foam_shift.y, choppiness, skewness.x, skewness.y]), [unpack_sets[write_output][spectrum_layer], fft_buffer_set])
+	var push := GRERenderingContext.create_push_constant([
+		slot, displacement_scale, choppiness, skewness.x, skewness.y])
+	pipelines[&'fft_unpack'].call(context, compute_list, push, [unpack_sets[write_output][spectrum_layer], fft_buffer_set])
 
 	## --- MIP CHAINS (displacement, normal and variance maps of this layer, up to five levels a dispatch) ---
 	for step in mip_steps.size():
